@@ -9,7 +9,8 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -432,6 +433,10 @@ def self_trigger_from_flags(
         snr=SELF_TRIGGER_DEFAULT_SNR if snr is None else snr,
     )
 
+
+# How long a menu change of the self-trigger snr waits for the capture worker:
+# a --debug capture reads back for about 7 s, and its timeout is 16 s.
+SELF_TRIGGER_SNR_CHANGE_TIMEOUT_S = 20.0
 
 # on=0 disables the firmware trigger (see l3_cli_triggerCfg).
 SELF_TRIGGER_OFF_COMMAND = "triggerCfg 0 0 0"
@@ -1004,6 +1009,78 @@ class IWR6843CaptureMonitor:
             return False
         self._events.put(_SerialJob(name=name, run=job))
         return True
+
+    def set_self_trigger_snr(
+        self, snr: float, *, timeout_s: float = SELF_TRIGGER_SNR_CHANGE_TIMEOUT_S
+    ) -> SelfTriggerConfig:
+        """Send the board a new self-trigger snr between captures and keep it.
+
+        Runs on the capture worker, so it waits behind a capture in flight. The
+        new trigger is kept for later rearms and radar restarts only once the
+        board accepts it. Raises ValueError for an snr below 1, RuntimeError
+        when the self-trigger is off, the monitor is not running or the board
+        refuses, and TimeoutError when the worker does not reach it in time
+        (the change is then dropped, never applied late).
+        """
+        current = self.self_trigger
+        if current is None:
+            raise RuntimeError("the self-trigger is off")
+        wanted = replace(current, snr=float(snr))  # SelfTriggerConfig checks snr >= 1
+        outcome: Future[SelfTriggerConfig] = Future()
+
+        def job(radar: IWR6843Radar) -> None:
+            if not outcome.set_running_or_notify_cancel():
+                return  # the caller gave up waiting: do not change the board late
+            try:
+                outcome.set_result(self._send_self_trigger(radar, wanted))
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                outcome.set_exception(exc)
+
+        if not self.submit("self-trigger snr", job):
+            raise RuntimeError("the IWR6843 monitor is not running")
+        try:
+            return outcome.result(timeout=timeout_s)
+        except FutureTimeout as exc:
+            outcome.cancel()
+            if outcome.cancelled():
+                raise TimeoutError(
+                    f"the radar was busy for {timeout_s:g}s; the sensitivity was not changed"
+                ) from exc
+            # The worker picked it up just as the wait ran out: take its answer.
+            return outcome.result()
+
+    def _send_self_trigger(
+        self, radar: IWR6843Radar, wanted: SelfTriggerConfig
+    ) -> SelfTriggerConfig:
+        """``triggerCfg`` for ``wanted``; on refusal, put the old one back."""
+        previous = self.self_trigger
+        try:
+            reply = radar.cmd(wanted.command, 2.0)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            reply = f"no reply ({exc})"
+        if "Error" not in reply and "Done" in reply:
+            self.self_trigger = wanted
+            logger.info(
+                "[IWR6843] Self-trigger snr %g -> %g (%s)",
+                previous.snr if previous else float("nan"),
+                wanted.snr,
+                wanted.command,
+            )
+            return wanted
+        # A refused line leaves the old trigger running, but a lost reply
+        # leaves the board unknown: send the old line again either way.
+        if previous is not None:
+            try:
+                restore = radar.cmd(previous.command, 2.0)
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                restore = f"no reply ({exc})"
+            if "Error" in restore or "Done" not in restore:
+                logger.error(
+                    "[IWR6843] Self-trigger could not be restored to %r: %s",
+                    previous.command,
+                    restore.strip(),
+                )
+        raise RuntimeError(f"IWR6843 refused the new sensitivity: {reply.strip()}")
 
     def run_on_other_profile(self, job: Callable[[IWR6843Radar], None]) -> None:
         """Run ``job`` (which retunes and restores the radar) with the trigger off.

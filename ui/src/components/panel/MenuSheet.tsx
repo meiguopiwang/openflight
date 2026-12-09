@@ -1,3 +1,5 @@
+import { useRef } from 'react';
+import { useDragScroll } from '../../hooks/useDragScroll';
 import { LOCALES, type LocaleId } from '../../i18n';
 import { useI18n } from '../../i18n/useI18n';
 import { useSystemStore } from '../../stores/useSystemStore';
@@ -7,6 +9,7 @@ import { useUnitPreference } from '../../state/useUnitPreference';
 import { getUnitsLabel, UNIT_SYSTEM_IDS } from '../../utils/units';
 import { SegmentedControl } from '../ui/SegmentedControl';
 import { SimStatus } from '../SimStatus';
+import { TriggerSensitivity } from './TriggerSensitivity';
 
 interface MenuSheetProps {
   onClose: () => void;
@@ -16,7 +19,8 @@ interface MenuSheetProps {
 /**
  * The sheet behind the footer logo button (design doc 6a `menuOpen6`).
  *
- * 6a draws Units / Shut down. Profiles live on their own panel. The System
+ * 6a draws Units / Shut down. Profiles live on their own panel. Trigger
+ * sensitivity (IWR6843 self-trigger units only) sits under Units. The System
  * block is an addition: the mockup replaced the old top header, and simulator
  * state had nowhere else to go. Battery lives in the footer.
  * Socket connection lives on the panel header LED.
@@ -27,11 +31,25 @@ export function MenuSheet({ onClose, onShutdown }: MenuSheetProps) {
   const { unitSystem, setUnitSystem } = useUnitPreference();
   const { theme, setTheme } = useThemeStore();
   const { locale, setLocale } = useLocaleStore();
+  // The sheet outgrows an 800×400 screen; a finger drag must scroll it.
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const dragScroll = useDragScroll(sheetRef);
 
   return (
     <>
       <button type="button" className="panel-scrim" onClick={onClose} aria-label={t('menu.close')} />
-      <div className="menu-sheet" role="dialog" aria-modal="true" aria-label={t('menu.title')}>
+      <div
+        ref={sheetRef}
+        className="menu-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('menu.title')}
+        onPointerDown={dragScroll.onPointerDown}
+        onPointerMove={dragScroll.onPointerMove}
+        onPointerUp={dragScroll.onPointerUp}
+        onPointerCancel={dragScroll.onPointerCancel}
+        onClickCapture={dragScroll.onClickCapture}
+      >
         <section className="menu-sheet__section">
           <span className="menu-sheet__section-title">{t('menu.units')}</span>
           <SegmentedControl
@@ -41,6 +59,8 @@ export function MenuSheet({ onClose, onShutdown }: MenuSheetProps) {
             onChange={setUnitSystem}
           />
         </section>
+
+        <TriggerSensitivity />
 
         <section className="menu-sheet__section">
           <span className="menu-sheet__section-title">{t('menu.theme')}</span>

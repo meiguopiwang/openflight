@@ -53,6 +53,16 @@ from .inclinometer.calibration import (
     save_level_calibration,
     undo_level_calibration,
 )
+from .iwr6843.trigger_settings import (
+    DEFAULT_SETTINGS_PATH as TRIGGER_SETTINGS_DEFAULT_PATH,
+    SNR_MAX as TRIGGER_SNR_MAX,
+    SNR_MIN as TRIGGER_SNR_MIN,
+    SNR_STEP as TRIGGER_SNR_STEP,
+    TriggerSettingsError,
+    check_adjustable_snr,
+    resolve_trigger_snr,
+    save_trigger_snr,
+)
 from .launch_monitor import SPIN_CONFIDENCE_HIGH, SPIN_CONFIDENCE_RELIABLE, Shot, summarize_shots
 from .ops243 import (
     UART_BAUD_COMMANDS,
@@ -187,6 +197,12 @@ INCLINOMETER_CALIBRATION_PATH = (
     Path.home() / ".config" / "openflight" / "inclinometer_calibration.json"
 )
 _inclinometer_calibration_lock = threading.Lock()
+
+# The self-trigger sensitivity the kiosk menu adjusts: where the value in force
+# came from ("command_line", "saved" or "default") and where a change is saved.
+SELF_TRIGGER_SETTINGS_PATH = TRIGGER_SETTINGS_DEFAULT_PATH
+self_trigger_snr_source = "default"
+_self_trigger_snr_lock = threading.Lock()
 
 
 class InclinometerOffsets(NamedTuple):
@@ -1484,10 +1500,12 @@ def _iwr6843_calibration_path(args) -> str:
 
 
 def _self_trigger_config(
-    args, array_depth_m: float | None = None
+    args, array_depth_m: float | None = None, *, snr: float | None = None
 ) -> "SelfTriggerConfig | None":
     """--iwr6843-self-trigger turns the firmware trigger on; the rest only tunes it.
 
+    ``snr`` is the value from _startup_self_trigger_snr; None takes the flag
+    (which, without the switch, is the partial command line refused here).
     Raises ValueError for tuning flags without the switch, so a partial
     command line cannot silently change which trigger drives the shot.
     """
@@ -1501,10 +1519,30 @@ def _self_trigger_config(
         config_path=args.iwr6843_config,
         bin_index=args.iwr6843_self_trigger_bin,
         offset_m=args.iwr6843_self_trigger_offset_m,
-        snr=args.iwr6843_self_trigger_snr,
+        snr=args.iwr6843_self_trigger_snr if snr is None else snr,
         flag="--iwr6843-self-trigger",
         array_depth_m=array_depth_m,
     )
+
+
+def _startup_self_trigger_snr(args) -> tuple[float | None, str]:
+    """The self-trigger snr to start with and its source.
+
+    The flag wins, then the value the menu saved, else the firmware default
+    (None). A saved file that cannot be used is reported and skipped: the
+    kiosk still starts, on the default, rather than on a value nobody chose.
+    Without the self-trigger nothing is read.
+    """
+    if not (args.iwr6843 and args.iwr6843_self_trigger):
+        return None, "default"
+    try:
+        return resolve_trigger_snr(args.iwr6843_self_trigger_snr, SELF_TRIGGER_SETTINGS_PATH)
+    except (OSError, TriggerSettingsError) as error:
+        logger.warning(
+            "[IWR6843] Saved self-trigger sensitivity ignored (%s); using the default", error
+        )
+        print(f"WARNING: saved self-trigger sensitivity ignored ({error}); using the default")
+        return None, "default"
 
 
 def _ops_pre_trigger_segments(args) -> int:
@@ -2265,6 +2303,108 @@ def inclinometer_level_calibration_undo():
             "calibrated_at": restored.calibrated_at,
         }
     )
+
+
+def _running_self_trigger_monitor():
+    """The capture monitor when the IWR6843 self-trigger is running, else None."""
+    monitor = getattr(iwr6843_runtime, "capture_monitor", None)
+    if monitor is None or getattr(monitor, "self_trigger", None) is None:
+        return None
+    return monitor
+
+
+def _self_trigger_state(monitor) -> dict:
+    """What the menu shows: the snr in force, the grid it may pick from, and its source."""
+    from .iwr6843.self_trigger import (  # pylint: disable=import-outside-toplevel
+        FIRMWARE_TRIGGER_DEFAULT_SNR,
+    )
+
+    return {
+        "enabled": True,
+        "snr": monitor.self_trigger.snr,
+        "min": TRIGGER_SNR_MIN,
+        "max": TRIGGER_SNR_MAX,
+        "step": TRIGGER_SNR_STEP,
+        "default": FIRMWARE_TRIGGER_DEFAULT_SNR,
+        "source": self_trigger_snr_source,
+        "can_adjust": self_trigger_snr_source != "command_line",
+    }
+
+
+@app.route("/api/iwr6843/self-trigger")
+def iwr6843_self_trigger():
+    """The self-trigger sensitivity for the menu; 404 when the self-trigger is off."""
+    monitor = _running_self_trigger_monitor()
+    if monitor is None:
+        return jsonify({"enabled": False}), 404
+    return jsonify(_self_trigger_state(monitor))
+
+
+@app.route("/api/iwr6843/self-trigger", methods=["POST"])
+def iwr6843_self_trigger_set():
+    """Send ``{"snr": x}`` to the board between captures, then save it.
+
+    It is applied first and saved second, so a value the board refuses is
+    never saved. A save that fails after the board took it says so: the
+    board runs it until the next start, which goes back to the saved one.
+    """
+    global self_trigger_snr_source  # pylint: disable=global-statement
+
+    monitor = _running_self_trigger_monitor()
+    if monitor is None:
+        return jsonify({"error": "unavailable", "message": "The self-trigger is not running"}), 404
+    if self_trigger_snr_source == "command_line":
+        return (
+            jsonify(
+                {
+                    "error": "locked_by_flags",
+                    "message": "Set by --iwr6843-self-trigger-snr at startup. "
+                    "Remove that flag to adjust it here.",
+                }
+            ),
+            409,
+        )
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or "snr" not in body:
+        return jsonify({"error": "bad_request", "message": 'Send {"snr": <number>}'}), 400
+    try:
+        snr = check_adjustable_snr(body["snr"])
+    except TriggerSettingsError as error:
+        return jsonify({"error": "bad_request", "message": str(error)}), 400
+
+    with _self_trigger_snr_lock:
+        try:
+            monitor.set_self_trigger_snr(snr)
+        except TimeoutError as error:
+            return jsonify({"error": "busy", "message": f"{error}. Try again."}), 503
+        except (RuntimeError, ValueError) as error:
+            return jsonify({"error": "refused", "message": str(error)}), 502
+        session_log = get_session_logger()
+        if session_log is not None:
+            session_log.log_config_change({"iwr6843_self_trigger_snr": snr}, source="menu")
+        try:
+            save_trigger_snr(
+                SELF_TRIGGER_SETTINGS_PATH,
+                snr,
+                changed_at=datetime.now().isoformat(timespec="seconds"),
+            )
+        except OSError as error:
+            logger.warning("[IWR6843] Could not save the self-trigger sensitivity: %s", error)
+            return (
+                jsonify(
+                    {
+                        **_self_trigger_state(monitor),
+                        "applied": True,
+                        "saved": False,
+                        "error": "save_failed",
+                        "message": "Applied, but not saved: the next start will not keep it "
+                        f"({error})",
+                    }
+                ),
+                500,
+            )
+        self_trigger_snr_source = "saved"
+    return jsonify({**_self_trigger_state(monitor), "applied": True, "saved": True})
 
 
 @app.route("/api/camera/replays/<replay_id>/prepare", methods=["GET", "POST"])
@@ -6693,8 +6833,12 @@ def main():
         except ValueError as error:
             parser.error(f"--iwr6843-array-depth-m or the calibration's array_depth_m: {error}")
     try:
+        global self_trigger_snr_source  # pylint: disable=global-statement
+        startup_snr, self_trigger_snr_source = _startup_self_trigger_snr(args)
         self_trigger_config = (
-            _self_trigger_config(args, iwr6843_array_depth_m) if args.iwr6843 else None
+            _self_trigger_config(args, iwr6843_array_depth_m, snr=startup_snr)
+            if args.iwr6843
+            else None
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))

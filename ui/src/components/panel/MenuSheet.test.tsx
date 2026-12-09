@@ -65,3 +65,16 @@ describe('MenuSheet battery', () => {
     useSystemStore.setState({ powerStatus: null });
   });
 });
+
+describe('MenuSheet trigger sensitivity', () => {
+  it('puts the trigger sensitivity section under Units and before Theme', () => {
+    const html = renderMenu();
+
+    const units = html.indexOf('menu-sheet__section-title">Units');
+    const trigger = html.indexOf('menu-sheet__section-title">Trigger sensitivity');
+    const theme = html.indexOf('menu-sheet__section-title">Theme');
+    expect(units).toBeGreaterThan(-1);
+    expect(trigger).toBeGreaterThan(units);
+    expect(theme).toBeGreaterThan(trigger);
+  });
+});

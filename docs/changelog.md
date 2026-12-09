@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Trigger sensitivity in the kiosk menu.** On units running the IWR6843
+  self-trigger, the menu has − and + buttons for the trigger's snr, from 1
+  to 6 in steps of 0.25. Each step goes to the radar between captures, with
+  no restart, and is saved to `~/.config/openflight/iwr6843_self_trigger.json`
+  for the next start. `--iwr6843-self-trigger-snr` still wins when given, and
+  the menu then shows the value as set by a startup flag and does not change
+  it. A value the radar refuses is never saved, and the old trigger is sent
+  again. A change that waits longer than 20 s behind a capture is dropped,
+  not applied late. Each change is logged as a `config_change` entry. The menu
+  sheet now scrolls by dragging on short screens.
 - **The flashing guide shows which button is RESET:** the lower of the IWR6843LEVM's
   two push buttons, with a drawing.
 - **IWR6843 firmware 1.0.5 ships in `firmware/releases/`.**

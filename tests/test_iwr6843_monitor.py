@@ -1021,6 +1021,207 @@ def test_other_profile_turns_the_trigger_off_and_back_on_even_on_failure(tmp_pat
     assert lines == ["triggerCfg 12 6.0 1", SELF_TRIGGER_OFF_COMMAND, "triggerCfg 12 6.0 1"]
 
 
+# ---------------------------------------------------------------- live snr changes
+
+
+class ScriptedCliRadar(SelfTriggerRadar):
+    """SelfTriggerRadar whose CLI replies (or errors) come from a script per line."""
+
+    def __init__(self, raw: bytes, replies: dict[str, list[str | Exception]]):
+        super().__init__(raw)
+        self.replies = replies
+
+    def cmd(self, line: str, window: float = 1.5) -> str:
+        super().cmd(line, window)
+        scripted = self.replies.get(line)
+        reply = scripted.pop(0) if scripted else "Done\n"
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def _sent(radar) -> list[str]:
+    return [line for line, _thread in radar.commands]
+
+
+def test_snr_change_is_sent_on_the_worker_and_kept(tmp_path):
+    radar = SelfTriggerRadar(_raw_dump())
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+
+    applied = monitor.set_self_trigger_snr(2.5, timeout_s=1.0)
+
+    assert applied == SelfTriggerConfig(tee_bin=12, snr=2.5)
+    assert monitor.self_trigger == applied
+    assert radar.commands[-1] == ("triggerCfg 12 2.5 1", "iwr6843-capture")
+    monitor.stop()
+
+
+def test_a_kept_snr_is_what_later_rearms_send(tmp_path):
+    """run_on_other_profile (and a radar restart) re-applies the trigger in force."""
+    radar = SelfTriggerRadar(_raw_dump())
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+    monitor.set_self_trigger_snr(3.25, timeout_s=1.0)
+    done = threading.Event()
+
+    def job(_radar):
+        try:
+            monitor.run_on_other_profile(lambda _r: None)
+        finally:
+            done.set()
+
+    monitor.submit("late-window", job)
+    assert done.wait(1.0)
+    monitor.stop()
+
+    assert _sent(radar)[-2:] == [SELF_TRIGGER_OFF_COMMAND, "triggerCfg 12 3.25 1"]
+
+
+def test_a_refused_snr_restores_the_old_trigger_and_raises(tmp_path):
+    radar = ScriptedCliRadar(_raw_dump(), {"triggerCfg 12 2.5 1": ["Error: trigger snr\n"]})
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+
+    with pytest.raises(RuntimeError, match="refused the new sensitivity: Error: trigger snr"):
+        monitor.set_self_trigger_snr(2.5, timeout_s=1.0)
+
+    assert monitor.self_trigger == SelfTriggerConfig(tee_bin=12, snr=6.0)
+    assert _sent(radar)[-2:] == ["triggerCfg 12 2.5 1", "triggerCfg 12 6.0 1"]
+    monitor.stop()
+
+
+def test_a_reply_without_done_counts_as_refused(tmp_path):
+    radar = ScriptedCliRadar(_raw_dump(), {"triggerCfg 12 2.5 1": ["\n"]})
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+
+    with pytest.raises(RuntimeError, match="refused"):
+        monitor.set_self_trigger_snr(2.5, timeout_s=1.0)
+
+    assert monitor.self_trigger.snr == 6.0
+    monitor.stop()
+
+
+def test_a_lost_reply_restores_the_old_trigger_and_raises(tmp_path):
+    radar = ScriptedCliRadar(_raw_dump(), {"triggerCfg 12 2.5 1": [OSError("serial gone")]})
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+
+    with pytest.raises(RuntimeError, match="no reply \\(serial gone\\)"):
+        monitor.set_self_trigger_snr(2.5, timeout_s=1.0)
+
+    assert monitor.self_trigger.snr == 6.0
+    assert _sent(radar)[-1] == "triggerCfg 12 6.0 1"
+    monitor.stop()
+
+
+def test_a_failed_restore_is_logged_and_the_change_still_raises(tmp_path, caplog):
+    radar = ScriptedCliRadar(
+        _raw_dump(),
+        {
+            "triggerCfg 12 2.5 1": ["Error: trigger snr\n"],
+            # The start's own triggerCfg succeeds; the restore after it fails.
+            "triggerCfg 12 6.0 1": ["Done\n", OSError("serial gone")],
+        },
+    )
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+
+    with caplog.at_level(logging.ERROR, logger="openflight.iwr6843.monitor"):
+        with pytest.raises(RuntimeError, match="refused"):
+            monitor.set_self_trigger_snr(2.5, timeout_s=1.0)
+
+    assert "could not be restored to 'triggerCfg 12 6.0 1'" in caplog.text
+    assert monitor.self_trigger.snr == 6.0
+    monitor.stop()
+
+
+def test_snr_below_one_is_refused_before_anything_is_sent(tmp_path):
+    radar = SelfTriggerRadar(_raw_dump())
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+    sent_before = list(radar.commands)
+
+    with pytest.raises(ValueError, match="snr must be >= 1"):
+        monitor.set_self_trigger_snr(0.5, timeout_s=1.0)
+
+    assert radar.commands == sent_before
+    monitor.stop()
+
+
+def test_snr_change_needs_the_self_trigger(tmp_path):
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=FakeRadar(_raw_dump()),
+        button_factory=FakeButton,
+    )
+    monitor.start()
+
+    with pytest.raises(RuntimeError, match="self-trigger is off"):
+        monitor.set_self_trigger_snr(2.5, timeout_s=1.0)
+    monitor.stop()
+
+
+def test_snr_change_needs_a_running_monitor(tmp_path):
+    monitor = _self_trigger_monitor(tmp_path, SelfTriggerRadar(_raw_dump()))
+
+    with pytest.raises(RuntimeError, match="not running"):
+        monitor.set_self_trigger_snr(2.5, timeout_s=1.0)
+
+
+def test_snr_change_waits_behind_a_busy_worker(tmp_path):
+    radar = SelfTriggerRadar(_raw_dump())
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+    release = threading.Event()
+    started = threading.Event()
+
+    def busy(_radar):
+        started.set()
+        release.wait(1.0)
+
+    monitor.submit("busy", busy)
+    assert started.wait(1.0)
+    threading.Timer(0.05, release.set).start()
+
+    applied = monitor.set_self_trigger_snr(2.0, timeout_s=1.0)
+
+    assert applied.snr == 2.0
+    assert _sent(radar)[-1] == "triggerCfg 12 2.0 1"
+    monitor.stop()
+
+
+def test_a_timed_out_snr_change_is_never_applied_late(tmp_path):
+    radar = SelfTriggerRadar(_raw_dump())
+    monitor = _self_trigger_monitor(tmp_path, radar)
+    monitor.start()
+    release = threading.Event()
+    started = threading.Event()
+    after = threading.Event()
+
+    def busy(_radar):
+        started.set()
+        release.wait(2.0)
+
+    monitor.submit("busy", busy)
+    assert started.wait(1.0)
+
+    with pytest.raises(TimeoutError, match="busy for 0.05s; the sensitivity was not changed"):
+        monitor.set_self_trigger_snr(2.0, timeout_s=0.05)
+
+    release.set()
+    monitor.submit("after", lambda _radar: after.set())  # runs after the dropped change
+    assert after.wait(1.0)
+    monitor.stop()
+
+    assert "triggerCfg 12 2.0 1" not in _sent(radar)
+    assert monitor.self_trigger.snr == 6.0
+
+
 def test_trigger_during_a_serial_job_is_rejected(tmp_path):
     config = tmp_path / "radar.cfg"
     config.write_text("sensorStart\n", encoding="utf-8")

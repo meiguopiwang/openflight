@@ -109,6 +109,16 @@ def mock_sim():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_self_trigger_settings(tmp_path_factory, monkeypatch):
+    """Keep main() off a sensitivity the kiosk menu saved on this machine."""
+    import openflight.server as server_module  # pylint: disable=import-outside-toplevel
+
+    settings = tmp_path_factory.mktemp("self_trigger") / "iwr6843_self_trigger.json"
+    monkeypatch.setattr(server_module, "SELF_TRIGGER_SETTINGS_PATH", settings)
+    monkeypatch.setattr(server_module, "self_trigger_snr_source", "default")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_profile_store(tmp_path_factory, monkeypatch):
     """Keep ProfileStore() off ~/.config/openflight/profiles.json during tests."""
     roster = tmp_path_factory.mktemp("profiles") / "profiles.json"

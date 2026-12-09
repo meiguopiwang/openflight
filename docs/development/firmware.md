@@ -20,21 +20,21 @@ once, then choose a profile by passing its `.cfg` to OpenFlight.
 
 | Component | Current value |
 |---|---|
-| Flash image | `firmware/releases/l3_dump_configurable_capture_20260818.bin` |
+| Flash image | `firmware/releases/openflight_iwr6843_v1.0.5.bin` |
 | Runtime configs | See [Choose A Profile](../iwr6843/index.md#choose-a-profile) |
 | Reference calibration | `config/iwr6843_calibration_reference.json` |
 | Native build | `make -C firmware build-native` |
 | Container build | `make -C firmware docker-build` |
-| Flash image size | 430,916 bytes |
-| Flash SHA-256 | `664b2360dc7d6f8e7300eb53f980faf5294d25d7c1e8c93692f8756a62ea8dde` |
+| Flash image size | 520,452 bytes |
+| Flash SHA-256 | `0a2c9157055827fe084537be59e0cafb9d466db111311906dfc7e7216cd17d1d` |
 | Validate on hardware | `uv run python scripts/hardware-test/test_iwr_firmware.py` (see [Firmware Feature Check](../iwr6843/verify.md#firmware-feature-check)) |
 | Dump format | Variable-width, timed complex range-FFT snapshots |
-| Release version | `firmware/VERSION` (semver); the image above predates versioning |
+| Release version | 1.0.5 (`firmware/VERSION`, semver); `openflight-firmware query` reads it back from a flashed board |
 
 Verify the checked-in image before flashing:
 
 ```bash
-sha256sum firmware/releases/l3_dump_configurable_capture_20260818.bin
+sha256sum firmware/releases/openflight_iwr6843_v1.0.5.bin
 ```
 
 After flashing, run the firmware CLI test suite on the Pi. It covers every
@@ -95,7 +95,8 @@ silently hiding cadence failures.
 ## Onboard Self-Trigger
 
 With `--iwr6843-self-trigger` the firmware, not the sound gate, decides when
-impact is imminent. Once per completed frame the detect task scores the range
+impact is imminent. [How the IWR6843 works](../how-it-works/iwr6843.md#how-the-self-trigger-works)
+shows the same in diagrams. Once per completed frame the detect task scores the range
 bins around the tee. The front end in `firmware/iwr6843/l3_trigger.c` keeps the
 floor and the trace, and the club track fires:
 
@@ -136,7 +137,7 @@ The self-trigger is armed and tuned over the CLI:
 
 ```text
 triggerCfg <globalBin> <snr> <on> [approach past stat]
-triggerLog [trace|track|shot|result|perf|timing|clear]
+triggerLog [trace|track|shot|fire|result|perf|timing|clear]
 trackCfg detectCore [dss|verify]
 trackCfg cal <pitchDeg> <yawDeg> <rollDeg> <azOffsetRad> <elOffsetDeg> <rangeBiasM>
 trackCfg elem <index> <phaseRad> <gain>
@@ -154,6 +155,15 @@ still carrying the gate's `minCoh minStep minSpeed minApproach`, is refused
 rather than half applied. `trackCfg impact <horizonS>` sets how close to the
 frame's time the club's predicted crossing must be (default 4 ms); the old
 five-value line of the removed geometric detector is refused.
+
+`triggerLog fire` (firmware 1.0.5) prints the fire record: what the last fire
+since the rearm fired from. It holds the rule (`source=range|leave`,
+`cause=crossing|end`), the frame, the destination and tee bins, the running
+floor and threshold with the frames the floor was built over, the predicted
+offset, the band, and then one `firept` line per club point, oldest first.
+`valid=0` means no fire since the rearm. The same record rides in the dump
+(version 11, `dump_format.h`), and the replay starts its trigger floor from it
+instead of cold (#387).
 
 The crossing alone often never comes. On the 34 labelled swings the club's
 radar range when the ball leaves is 3-12 bins (median 7.4) short of the
@@ -357,9 +367,18 @@ sets the `impact_uncertain` quality bit.
 
 The host reads that packet on every capture, self-triggered or sound-triggered,
 before any readback (`l3track`/`l3sparse` rearm the ring, which resets the
-result). It rides on the capture as `onboard_result`, on the shot as
-`iwr6843_onboard` (the session JSONL keeps it), and the kiosk shows it under
-the Live tiles with each metric's provenance and confidence. The packet is
+result). The machine reaches RESULT only once the post-impact tail has landed
+and been scored (up to `impactFrames + ballFrames` frames after the fire
+frame: 30 ms on the default 2 ms profile), and `triggerLog result` answers at
+once with `ready=0` until then. After a self-trigger the host therefore reads
+it again every few milliseconds until `ready=1`, for at most twice the cfg's
+tail plus 100 ms from the `Triggered` notice (`onboard_result_wait_s`; 0.5 s
+when the cfg has no phased plan), and logs how long it took. A sound-gate edge
+reads it once: without `triggerCfg` the shot machine never runs, so a
+sound-triggered capture has no result to wait for. The packet rides on the
+capture as `onboard_result`, on the shot as `iwr6843_onboard` (the session
+JSONL keeps it), and the kiosk shows it under the Live tiles with each
+metric's provenance and confidence. The packet is
 the shot's only IWR source:
 
 - **Launch angles.** Its vertical and horizontal launch go on the shot with
@@ -368,8 +387,9 @@ the shot's only IWR source:
   with status `onboard`.
 - **Host corrections.** The host adds `--iwr6843-azimuth-offset-deg` to
   horizontal launch and club path, because the board runs with azimuth
-  offset 0. It adds the inclinometer's effective-minus-configured tilt to
-  vertical launch and attack angle.
+  offset 0. With an inclinometer, the board starts at the configured tilt
+  plus the enclosure's startup pitch, and the host adds the shot's effective
+  tilt minus that pitch to vertical launch and attack angle.
 
 Without `--debug` the ring is never read back; the frozen ring is released
 straight away. With `--debug` it is read back, saved, and run through the
@@ -1079,9 +1099,10 @@ matching host-parser change and regression tests in the same commit.
 | `firmware/iwr6843/mss.cfg` | SYS/BIOS configuration |
 | `firmware/iwr6843/mss_linker.cmd` | Places the ring and optional scratch buffers in L3 RAM |
 | `firmware/Makefile` | Toolchain setup and production firmware build target |
-| `firmware/releases/` | The single checked-in, validated flash image |
+| `firmware/releases/` | Versioned release images (current: v1.0.5), plus test and bisect images |
 | `firmware/flash_iwr6843.py` | Pi-compatible IWR6843 ROM bootloader client |
-| `config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg` | Default wide IQ16 capture profile |
+| `config/iwr6843_l3dump_wide_24f2ms_53bin_iq16_window_hann.cfg` | Default wide IQ16 capture profile: 2 ms frames, Hann range window |
+| `config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg` | Wide IQ16 at 3 ms, the fallback to the 2 ms Hann default |
 | `config/iwr6843_l3dump_dense_45f2ms_53bin_iq8.cfg` | Dense IQ8 capture profile with a 54 ms ball phase |
 | `config/iwr6843_l3dump_dense_36f2ms_53bin_iq8_wide_late.cfg` | Experimental dense IQ8 capture with the wide late-flight window |
 | `src/openflight/iwr6843/dump.py` | Python decoder and executable format reference |
@@ -1357,7 +1378,7 @@ Leave the board in flash mode and run:
 
 ```bash
 uv run python firmware/flash_iwr6843.py \
-  firmware/releases/l3_dump_configurable_capture_20260818.bin \
+  firmware/releases/openflight_iwr6843_v1.0.5.bin \
   --port /dev/ttyUSB0
 ```
 
@@ -1535,10 +1556,10 @@ Also check:
 | Probe receives no ROM response | Wrong CP2105 interface or RESET timing | Use Enhanced/UARTA, type `READY`, then RESET only when prompted |
 | Flash fails after erase | Image transfer was interrupted | Leave flash mode enabled and rerun the full flash command; the ROM bootloader remains available |
 | No CLI after flashing | Board remains in flash mode or was not reset | Restore functional switches and press RESET |
-| Server rejects `captureFormat`, `iq8Scale`, or `phaseCaptureCfg` | Older firmware is flashed | Flash `l3_dump_configurable_capture_20260818.bin`, reset in functional mode, and retry |
+| Server rejects `captureFormat`, `iq8Scale`, or `phaseCaptureCfg` | Older firmware is flashed | Flash `openflight_iwr6843_v1.0.5.bin`, reset in functional mode, and retry |
 | Dump length differs from the selected profile | Wrong config, interrupted UART transfer, or stale process | Verify firmware SHA-256, use Enhanced/UARTA, stop serial owners, reset, and retry |
 | Dense profile reports sustained `hwa_missed`, `iq8_overrun`, or `iq8_edma_err` | The requested cadence exceeds processing time or EDMA packing failed | Return to the wide profile and inspect `stats`; do not trust descriptor cadence from a missed-frame run |
-| `openflight-firmware query` reports an unversioned image | The flashed image predates `stats version` | Build and flash a versioned release |
+| `openflight-firmware query` reports an unversioned image | The flashed image predates `stats version` | Flash `firmware/releases/openflight_iwr6843_v1.0.5.bin` (or build a versioned release) |
 | Build stops with `... already exists` | `firmware/VERSION` was not bumped since the last release | `make -C firmware bump-version PART=patch`, then rebuild |
 | First run works but restart hangs | Retired v1 image or incomplete shutdown | Flash the current release image and reset in functional mode |
 

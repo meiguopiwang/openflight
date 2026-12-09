@@ -658,14 +658,80 @@ class TestIWR6843ShotIntegration:
         )
         return captured
 
+    @staticmethod
+    def _enclosure_at(monkeypatch, pitch_deg):
+        """An inclinometer already running at startup, stable at ``pitch_deg`` (None: moving)."""
+        from openflight.inclinometer import OrientationSnapshot, SnapshotSelection
+
+        snapshot = (
+            None
+            if pitch_deg is None
+            else OrientationSnapshot(
+                timestamp=1.0,
+                x_g=0.0,
+                y_g=0.0,
+                z_g=1.0,
+                gravity_g=1.0,
+                raw_pitch_deg=pitch_deg,
+                calibrated_pitch_deg=pitch_deg,
+                pitch_std_deg=0.05,
+                sample_count=8,
+                raw_roll_deg=0.0,
+                calibrated_roll_deg=0.0,
+            )
+        )
+        selection = SnapshotSelection(
+            snapshot=snapshot, status="stable" if snapshot else "moving", age_s=0.1
+        )
+        monkeypatch.setattr(
+            server_module,
+            "inclinometer_service",
+            SimpleNamespace(
+                snapshot_for_impact=lambda _t: selection,
+                wait_for_stable=lambda timeout_s=2.0: selection,
+            ),
+        )
+
+    def test_the_board_starts_at_the_enclosures_tilt(self, monkeypatch, tmp_path):
+        """With an inclinometer the configured tilt is relative to the enclosure;
+        the board's fit (tee anchor, floor image) needs the enclosure's pitch on
+        top. Read once at startup, like every other board setting."""
+        self._enclosure_at(monkeypatch, 2.0)
+        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
+
+        configured = math.degrees(server_module.iwr6843_runtime.calibration.tilt_rad)
+        board = captured["board_calibration"]
+        assert board.pitch_deg == pytest.approx(configured + 2.0)
+        assert server_module.iwr6843_runtime_config["board_tilt_deg"] == pytest.approx(
+            configured + 2.0
+        )
+        assert server_module.iwr6843_runtime_config["board_tilt_enclosure_pitch_deg"] == 2.0
+        server_module.iwr6843_runtime = None
+
+    @pytest.mark.parametrize("pitch_deg", ["none", None])
+    def test_the_board_keeps_the_configured_tilt_without_a_stable_enclosure(
+        self, monkeypatch, tmp_path, pitch_deg
+    ):
+        """No inclinometer ("none"), or one that is not stable yet (None)."""
+        if pitch_deg == "none":
+            monkeypatch.setattr(server_module, "inclinometer_service", None)
+        else:
+            self._enclosure_at(monkeypatch, pitch_deg)
+        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
+
+        configured = math.degrees(server_module.iwr6843_runtime.calibration.tilt_rad)
+        assert captured["board_calibration"].pitch_deg == pytest.approx(configured)
+        assert server_module.iwr6843_runtime_config["board_tilt_enclosure_pitch_deg"] is None
+        server_module.iwr6843_runtime = None
+
     def test_init_iwr6843_has_no_host_freeze_delay(self, monkeypatch, tmp_path):
         """Production capture must always request the firmware-frozen boundary ring immediately."""
         captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
 
         assert "freeze_delay_s" not in captured
         # The monitor places the impact and ball windows on the tee, from the
-        # antenna: the tape reading is from the enclosure face, the array 30 mm behind it.
-        assert captured["tee_range_m"] == pytest.approx(1.605)
+        # antenna: the tape reading is from the enclosure face, the array 27 mm behind it.
+        assert captured["tee_range_m"] == pytest.approx(1.602)
         assert captured["armed"] is False
         assert server_module.iwr6843_runtime.tdm_sign_policy == "positive"
         assert server_module.iwr6843_runtime_config["tdm_sign_policy"] == "positive"
@@ -681,7 +747,7 @@ class TestIWR6843ShotIntegration:
         captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
 
         assert captured["tee_range_m"] == pytest.approx(1.575 + ARRAY_DEPTH_M)
-        assert server_module.iwr6843_runtime.calibration.tee_range_m == pytest.approx(1.605)
+        assert server_module.iwr6843_runtime.calibration.tee_range_m == pytest.approx(1.602)
         config = server_module.iwr6843_runtime_config
         assert config["tee_slant_range_m"] == 1.575
         assert config["array_depth_m"] == ARRAY_DEPTH_M
@@ -696,6 +762,31 @@ class TestIWR6843ShotIntegration:
 
         assert server_module.iwr6843_runtime.net_range_m == pytest.approx(4.6 + ARRAY_DEPTH_M)
         assert server_module.iwr6843_runtime_config["net_range_m"] == 4.6
+        server_module.iwr6843_runtime = None
+
+    def test_init_iwr6843_takes_another_fronts_array_depth(self, monkeypatch, tmp_path):
+        """The enclosure repo's v1 radar front holds the array about 16 mm behind the
+        face, not 30: the tee and the net move with it, and the log says which."""
+        captured = self._init_capturing_monitor_kwargs(
+            monkeypatch, tmp_path, array_depth_m=0.016, array_depth_source="calibration"
+        )
+
+        assert captured["tee_range_m"] == pytest.approx(1.575 + 0.016)
+        assert server_module.iwr6843_runtime.calibration.tee_range_m == pytest.approx(1.591)
+        assert server_module.iwr6843_runtime.net_range_m == pytest.approx(4.6 + 0.016)
+        config = server_module.iwr6843_runtime_config
+        assert config["tee_slant_range_m"] == 1.575
+        assert (config["array_depth_m"], config["array_depth_source"]) == (0.016, "calibration")
+        server_module.iwr6843_runtime = None
+
+    def test_init_iwr6843_defaults_to_the_30_mm_depth(self, monkeypatch, tmp_path):
+        self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
+
+        config = server_module.iwr6843_runtime_config
+        assert (config["array_depth_m"], config["array_depth_source"]) == (
+            ARRAY_DEPTH_M,
+            "default",
+        )
         server_module.iwr6843_runtime = None
 
     def test_a_missing_net_stays_missing(self, monkeypatch, tmp_path):
@@ -1498,6 +1589,32 @@ class TestIWR6843ShotIntegration:
         assert shot.launch_angle_horizontal == pytest.approx(-1.2)
         assert shot.experimental_club_path_deg == pytest.approx(2.5)
 
+    def test_a_board_started_at_the_effective_tilt_is_not_corrected_again(self, monkeypatch):
+        """The board was given the enclosure's pitch at startup, so its angles already
+        include it: adding the pitch again would double it."""
+        inclinometer = {
+            "applied": True,
+            "configured_iwr_tilt_deg": 11.5,
+            "effective_iwr_tilt_deg": 16.0,
+            "board_iwr_tilt_deg": 16.0,
+        }
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), inclinometer=inclinometer)
+
+        assert shot.launch_angle_vertical == pytest.approx(14.5)
+        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
+
+    def test_the_correction_is_what_the_enclosure_moved_since_startup(self, monkeypatch):
+        inclinometer = {
+            "applied": True,
+            "configured_iwr_tilt_deg": 11.5,
+            "effective_iwr_tilt_deg": 16.0,
+            "board_iwr_tilt_deg": 14.0,
+        }
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), inclinometer=inclinometer)
+
+        assert shot.launch_angle_vertical == pytest.approx(16.5)
+        assert shot.experimental_attack_angle_deg == pytest.approx(-1.0)
+
     def test_unapplied_inclinometer_leaves_onboard_vertical_alone(self, monkeypatch):
         inclinometer = {
             "applied": False,
@@ -1539,6 +1656,21 @@ class TestIWR6843ShotIntegration:
         assert record["iwr_ball_speed_mph"] == pytest.approx(60.0 * 2.23694)
         assert record["ball_delta_mph"] == pytest.approx(60.0 * 2.23694 - 100.0)
         assert record["verdict"] == "valid" and record["iwr_club_confidence"] == pytest.approx(0.8)
+
+    @pytest.mark.parametrize("record", [{"valid": True, "cause": "crossing"}, None])
+    def test_the_dumps_fire_record_goes_to_the_session_log(self, monkeypatch, record):
+        logged = []
+        session = SimpleNamespace(
+            stats={"shots_detected": 1},
+            log_iwr6843_capture=lambda **kwargs: logged.append(kwargs),
+            log_iwr_ops_comparison=lambda record: None,
+        )
+        capture = self._read_back_capture(fire_record=record)
+        self._onboard_shot(
+            monkeypatch, self._onboard_packet(), capture=capture, session_log=session
+        )
+
+        assert logged[0]["fire_record"] == record
 
     def test_onboard_only_capture_is_still_logged_to_the_session(self, monkeypatch):
         logged = []
@@ -6285,8 +6417,8 @@ class TestSelfTriggerCli:
             server_module._self_trigger_config(_self_trigger_args(**{flag: value}))
 
     def test_switch_alone_watches_past_the_ball_at_snr_1(self):
-        """A tee measured 1.575 m from the enclosure face is 1.605 m from the
-        antenna array (30 mm behind the face): bin 34. The trigger's bin is two
+        """A tee measured 1.575 m from the enclosure face is 1.602 m from the
+        antenna array (27 mm behind the face): bin 34. The trigger's bin is two
         short of it, moved 0.2 m (4 bins) downrange by default: 36. A swing's
         line carries through the ball; a backswing or a waggle does not."""
         config = server_module._self_trigger_config(_self_trigger_args(iwr6843_self_trigger=True))
@@ -6389,6 +6521,75 @@ class TestSelfTriggerCli:
 
         assert captured["self_trigger"].tee_bin == 34
 
+    def test_the_self_trigger_bin_follows_the_array_depth(self):
+        """1.55 m tape: 27 mm deep the ball is bin 34, 16 mm deep (v1 front) bin 33."""
+        args = _self_trigger_args(iwr6843_self_trigger=True, iwr6843_tee_m=1.55)
+        default = server_module._self_trigger_config(args)
+        v1 = server_module._self_trigger_config(args, array_depth_m=0.016)
+
+        assert default.tee_bin - v1.tee_bin == 1
+
+    def _main_init_kwargs(self, monkeypatch, *argv):
+        captured = {}
+
+        def fake_init(**kwargs):
+            captured.update(kwargs)
+            raise SystemExit(99)
+
+        monkeypatch.setattr(server_module, "init_iwr6843", fake_init)
+        monkeypatch.setattr(sys, "argv", ["openflight-server", *argv])
+        with pytest.raises(SystemExit):
+            server_module.main()
+        return captured
+
+    def test_cli_array_depth_flag_reaches_the_monitor_and_the_trigger(self, monkeypatch):
+        captured = self._main_init_kwargs(
+            monkeypatch,
+            "--iwr6843",
+            "--iwr6843-self-trigger",
+            "--iwr6843-tee-m",
+            "1.55",
+            "--iwr6843-array-depth-m",
+            "0.016",
+        )
+        default = self._main_init_kwargs(
+            monkeypatch, "--iwr6843", "--iwr6843-self-trigger", "--iwr6843-tee-m", "1.55"
+        )
+
+        assert (captured["array_depth_m"], captured["array_depth_source"]) == (0.016, "flag")
+        assert default["self_trigger"].tee_bin - captured["self_trigger"].tee_bin == 1
+
+    def test_cli_takes_the_depth_from_this_boards_calibration(self, monkeypatch, tmp_path):
+        reference = json.loads(
+            Path("config/iwr6843_calibration_reference.json").read_text(encoding="utf-8")
+        )
+        cal = tmp_path / "iwr6843_calibration.json"
+        cal.write_text(json.dumps({**reference, "array_depth_m": 0.016}), encoding="utf-8")
+
+        captured = self._main_init_kwargs(monkeypatch, "--iwr6843", "--iwr6843-cal", str(cal))
+
+        assert (captured["array_depth_m"], captured["array_depth_source"]) == (
+            0.016,
+            "calibration",
+        )
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--iwr6843", "--iwr6843-array-depth-m", "16"], "array depth"),
+            (["--iwr6843", "--iwr6843-array-depth-m", "-0.01"], "array depth"),
+            (["--iwr6843-array-depth-m", "0.016"], "--iwr6843-array-depth-m requires --iwr6843"),
+        ],
+    )
+    def test_cli_refuses_a_bad_array_depth(self, monkeypatch, capsys, argv, message):
+        monkeypatch.setattr(sys, "argv", ["openflight-server", *argv])
+
+        with pytest.raises(SystemExit) as exc_info:
+            server_module.main()
+
+        assert exc_info.value.code == 2
+        assert message in capsys.readouterr().err
+
     def test_the_tee_is_measured_from_the_face_and_the_array_sits_behind_it(self):
         args = _self_trigger_args(iwr6843_tee_m=1.575)
 
@@ -6428,7 +6629,7 @@ class TestSelfTriggerCli:
         ("overrides", "expected"),
         [
             ({}, 16),
-            ({"iwr6843_self_trigger": True}, 24),
+            ({"iwr6843_self_trigger": True}, 16),
             ({"iwr6843_self_trigger": True, "sound_pre_trigger": 10}, 10),
             ({"sound_pre_trigger": 20}, 20),
         ],
@@ -6486,30 +6687,68 @@ class TestSelfTriggerLatency:
             ),
         )
 
-    def test_warns_when_s_bang_lands_after_the_pre_trigger_window(self, monkeypatch, caplog):
+    @staticmethod
+    def _latency_records(caplog):
+        return [r for r in caplog.records if "S! -> OPS freeze" in r.getMessage()]
+
+    def test_logs_the_ops_freeze_after_s_bang_not_impact(self, monkeypatch, caplog):
+        """2026-12-01 (Max): the line read "impact -> S!: -2.2 ms". The shot's
+        impact_timestamp is the OPS capture's freeze time, not impact, so the
+        number was S! -> OPS freeze with its sign flipped: the OPS froze 2.2 ms
+        after the Pi sent S!."""
         self._setup(monkeypatch, segments=16)
-        shot = SimpleNamespace(impact_timestamp=100.0)
+        shot = SimpleNamespace(impact_timestamp=100.0022)  # OPS froze
 
         with caplog.at_level("INFO"):
             server_module._check_self_trigger_latency(
-                shot, SimpleNamespace(trigger_timestamp=100.080)
+                shot, SimpleNamespace(trigger_timestamp=100.0)  # Pi sent S!
             )
 
-        record = next(r for r in caplog.records if "impact -> S!" in r.getMessage())
+        (record,) = self._latency_records(caplog)
+        assert record.levelname == "INFO"
+        assert "S! -> OPS freeze: 2.2 ms" in record.getMessage()
+        assert not [r for r in caplog.records if "impact -> S!" in r.getMessage()]
+
+    def test_warns_when_the_ops_froze_past_the_pre_trigger_window(self, monkeypatch, caplog):
+        """A freeze later than the pre-trigger window after S! has lost impact."""
+        self._setup(monkeypatch, segments=16)
+        shot = SimpleNamespace(impact_timestamp=100.080)
+
+        with caplog.at_level("INFO"):
+            server_module._check_self_trigger_latency(
+                shot, SimpleNamespace(trigger_timestamp=100.0)
+            )
+
+        (record,) = self._latency_records(caplog)
         assert record.levelname == "WARNING"
-        assert "80.0 ms" in record.getMessage()
+        assert "80.0 ms" in record.getMessage() and "68.3 ms" in record.getMessage()
 
     def test_inside_the_window_is_informational(self, monkeypatch, caplog):
-        self._setup(monkeypatch, segments=24)
-        shot = SimpleNamespace(impact_timestamp=100.0)
+        # S#16, the self-trigger default: a 12 ms late freeze is inside its 68 ms.
+        self._setup(monkeypatch, segments=16)
+        shot = SimpleNamespace(impact_timestamp=100.012)
 
         with caplog.at_level("INFO"):
             server_module._check_self_trigger_latency(
-                shot, SimpleNamespace(trigger_timestamp=100.012)
+                shot, SimpleNamespace(trigger_timestamp=100.0)
             )
 
-        record = next(r for r in caplog.records if "impact -> S!" in r.getMessage())
+        (record,) = self._latency_records(caplog)
         assert record.levelname == "INFO"
+
+    def test_without_the_ops_split_it_still_logs_the_freeze(self, monkeypatch, caplog):
+        runtime = FakeIWRRuntime()
+        runtime.self_trigger_enabled = True
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "monitor", SimpleNamespace())
+
+        with caplog.at_level("INFO"):
+            server_module._check_self_trigger_latency(
+                SimpleNamespace(impact_timestamp=100.003), SimpleNamespace(trigger_timestamp=100.0)
+            )
+
+        (record,) = self._latency_records(caplog)
+        assert "S! -> OPS freeze: 3.0 ms" in record.getMessage()
 
     def test_sound_gate_mode_logs_nothing(self, monkeypatch, caplog):
         monkeypatch.setattr(server_module, "iwr6843_runtime", FakeIWRRuntime())
@@ -6519,7 +6758,7 @@ class TestSelfTriggerLatency:
                 SimpleNamespace(impact_timestamp=1.0), SimpleNamespace(trigger_timestamp=1.5)
             )
 
-        assert not [r for r in caplog.records if "impact -> S!" in r.getMessage()]
+        assert not self._latency_records(caplog)
 
 
 class _OpenFlightRuntime(FakeIWRRuntime):
@@ -6677,3 +6916,72 @@ def test_shot_dict_carries_the_late_window_fields():
     assert data["descent_angle_deg"] == 40.0
     assert data["landing_angle_deg"] == 40.0
     assert data["landing_angle_source"] == "late_window_model_assisted"
+
+
+
+class TestIWR6843CaptureManifest:
+    """#383: each session that saves dumps writes its setup next to them."""
+
+    @staticmethod
+    def _logger(tmp_path):
+        return SimpleNamespace(
+            session_id="20261203_101500",
+            session_path=tmp_path / "session_20261203_101500_studio.jsonl",
+        )
+
+    @staticmethod
+    def _runtime(monkeypatch, tmp_path, **overrides):
+        config = {
+            "enabled": True,
+            "raw_dump_saved": True,
+            "output_dir": str(tmp_path / "iwr6843"),
+            "array_depth_source": "flag",
+            "radar_height_m": 0.0525,
+            "tilt_source": "command_line",
+            "firmware": {"version": "1.0.5"},
+        }
+        config.update(overrides)
+        monkeypatch.setattr(server_module, "iwr6843_runtime_config", config)
+        monkeypatch.setattr(server_module, "git_commit", lambda: "0123abcd")
+
+    def test_written_next_to_the_dumps_when_they_are_saved(self, monkeypatch, tmp_path):
+        self._runtime(monkeypatch, tmp_path)
+
+        path = server_module._write_iwr6843_capture_manifest(
+            self._logger(tmp_path), {"firmware": "1.2.3", "baud": 115200}
+        )
+
+        assert path == tmp_path / "iwr6843" / "manifest_20261203_101500.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        assert manifest["iwr6843"]["firmware"] == {"version": "1.0.5"}
+        assert manifest["ops243"] == {"firmware": "1.2.3", "baud": 115200}
+        assert manifest["openflight"]["git_commit"] == "0123abcd"
+        assert manifest["not_measured"] == []
+
+    def test_not_written_without_saved_dumps(self, monkeypatch, tmp_path):
+        self._runtime(monkeypatch, tmp_path, raw_dump_saved=False)
+        assert server_module._write_iwr6843_capture_manifest(self._logger(tmp_path), None) is None
+        assert not (tmp_path / "iwr6843").exists()
+
+    def test_not_written_without_the_iwr(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "iwr6843_runtime_config", {"enabled": False})
+        assert server_module._write_iwr6843_capture_manifest(self._logger(tmp_path), None) is None
+
+    def test_a_write_failure_warns_and_the_session_goes_on(self, monkeypatch, tmp_path, caplog):
+        self._runtime(monkeypatch, tmp_path)
+
+        def fail(*_a, **_k):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(server_module, "write_capture_manifest", fail)
+        with caplog.at_level("WARNING"):
+            assert (
+                server_module._write_iwr6843_capture_manifest(self._logger(tmp_path), None) is None
+            )
+        assert "disk full" in caplog.text
+
+    def test_unmeasured_defaults_are_warned_about(self, monkeypatch, tmp_path, caplog):
+        self._runtime(monkeypatch, tmp_path, tilt_source="calibration_file")
+        with caplog.at_level("WARNING"):
+            server_module._write_iwr6843_capture_manifest(self._logger(tmp_path), None)
+        assert "tilt_deg" in caplog.text

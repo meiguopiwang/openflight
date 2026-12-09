@@ -61,6 +61,7 @@ HOST_SOURCES = (
     "l3_detect_core.c",
     "l3_timing.c",
     "l3_window.c",
+    "l3_fire.c",
 )
 
 # l3_observation.h
@@ -1024,6 +1025,58 @@ class Impact(ctypes.Structure):
     ]
 
 
+class FirePoint(ctypes.Structure):
+    """``l3_fire_point_t``: one club point in the fire record (packed)."""
+
+    _pack_ = 1
+    _fields_ = [
+        ("frame", ctypes.c_uint32),
+        ("timestampUs", ctypes.c_uint32),
+        ("rangeBin", ctypes.c_float),
+        ("radialVelocityMps", ctypes.c_float),
+        ("energy", ctypes.c_float),
+    ]
+
+
+class FireRecord(ctypes.Structure):
+    """``l3_fire_record_t``: the state the self-trigger fired from (packed, #387).
+    ``fire_record.FIRE_RECORD`` reads the same bytes from a version 11 dump."""
+
+    _pack_ = 1
+    _fields_ = [
+        ("valid", ctypes.c_uint8),
+        ("source", ctypes.c_uint8),
+        ("cause", ctypes.c_uint8),
+        ("points", ctypes.c_uint8),
+        ("frame", ctypes.c_uint32),
+        ("impactTimestampUs", ctypes.c_uint32),
+        ("destBin", ctypes.c_uint16),
+        ("teeBin", ctypes.c_uint16),
+        ("approachBins", ctypes.c_uint16),
+        ("pastBins", ctypes.c_uint16),
+        ("stat", ctypes.c_uint8),
+        ("bandValid", ctypes.c_uint8),
+        ("trackWhy", ctypes.c_uint8),
+        ("leaveFired", ctypes.c_uint8),
+        ("floor", ctypes.c_float),
+        ("threshold", ctypes.c_float),
+        ("snr", ctypes.c_float),
+        ("trigFrames", ctypes.c_uint32),
+        ("bandLoBin", ctypes.c_float),
+        ("bandHiBin", ctypes.c_float),
+        ("offsetS", ctypes.c_float),
+        ("horizonS", ctypes.c_float),
+        ("endM", ctypes.c_float),
+        ("endMinMps", ctypes.c_float),
+        ("leaveSpeedMps", ctypes.c_float),
+        ("leaveStartBin", ctypes.c_float),
+        ("maxFirstBin", ctypes.c_uint16),
+        ("maxBins", ctypes.c_uint16),
+        ("maxStat", ctypes.c_float * TRIG_MAX_BINS),
+        ("point", FirePoint * TRACK_POINTS),
+    ]
+
+
 class ImpactFitCfg(ctypes.Structure):
     """``l3_impact_fit_cfg_t``."""
 
@@ -1400,6 +1453,7 @@ class Launch(ctypes.Structure):
         ("vlaValid", ctypes.c_uint8),
         ("anglesAccepted", ctypes.c_uint8),
         ("angleWhy", ctypes.c_uint8),
+        ("angleEdges", ctypes.c_uint8),
     ]
 
 
@@ -1616,6 +1670,13 @@ class AdaptiveWindows(ctypes.Structure):
 
 # l3_ball_fit.h
 BALL_FIT_WHY_NAMES = ("none", "ok", "few_angles", "scatter", "grid_edge", "no_tee", "uncertain")
+# L3_BALL_FIT_EDGE_* bit order: which search limit a grid_edge fit sat on.
+BALL_FIT_EDGE_NAMES = ("hla_min", "hla_max", "vla_min", "vla_max")
+
+
+def ball_fit_edge_names(edges: int) -> tuple[str, ...]:
+    """The search limits an ``l3_ball_fit_t.edges`` mask names, in bit order."""
+    return tuple(name for bit, name in enumerate(BALL_FIT_EDGE_NAMES) if edges & (1 << bit))
 
 
 class BallFit(ctypes.Structure):
@@ -1633,6 +1694,7 @@ class BallFit(ctypes.Structure):
         ("evaluations", ctypes.c_uint32),
         ("valid", ctypes.c_uint8),
         ("why", ctypes.c_uint8),
+        ("edges", ctypes.c_uint8),
     ]
 
 
@@ -1852,6 +1914,25 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
     ),
     "l3_impact_why_name": ([ctypes.c_uint8], ctypes.c_char_p),
     "l3_impact_cause_name": ([ctypes.c_uint8], ctypes.c_char_p),
+    "l3_fire_record_clear": ([_P(FireRecord)], None),
+    "l3_fire_record_take": (
+        [
+            _P(FireRecord),
+            ctypes.c_uint8,
+            _U32,
+            _U32,
+            _P(Trig),
+            _P(ClubTrack),
+            _P(Impact),
+            _P(Leave),
+            _P(Band),
+        ],
+        None,
+    ),
+    "l3_fire_source_name": ([ctypes.c_uint8], ctypes.c_char_p),
+    "l3_fire_record_format": ([_P(FireRecord), *_TEXT], ctypes.c_int32),
+    "l3_fire_record_format_point": ([_P(FireRecord), _U32, *_TEXT], ctypes.c_int32),
+    "l3_fire_record_size": ([], _U32),
     "l3_band_noise_update_span": (
         [_P(BandNoise), _U32, _U32, _U32, _U32, _P(BinObs), _U32],
         None,
@@ -1987,6 +2068,8 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
     "l3_ball_fit_direction": ([_F32, _F32, _P(Vec3)], None),
     "l3_ball_fit_run": ([_P(BallFitCfg), _P(Vec3), _P(ClubTrack), _P(BallFit)], _U32),
     "l3_ball_fit_why_name": ([ctypes.c_uint8], ctypes.c_char_p),
+    "l3_ball_fit_edges": ([_P(BallFitCfg), ctypes.c_float, ctypes.c_float], ctypes.c_uint8),
+    "l3_ball_fit_edge_text": ([ctypes.c_uint8, *_TEXT], ctypes.c_int32),
     "l3_ball_track_cfg_defaults": ([_P(BallTrackCfg)], None),
     "l3_ball_track_init": ([_P(BallTrack), _P(BallTrackCfg)], None),
     "l3_ball_track_reset": ([_P(BallTrack)], None),
@@ -2100,14 +2183,18 @@ def _ziglang_available() -> bool:
 def host_compiler_command() -> list[str] | None:
     """The command that runs a host C compiler, or None.
 
-    The first of cc, gcc or clang on PATH; failing those, ``zig cc`` from the
-    ``ziglang`` wheel, which is how a Windows checkout with no toolchain
-    builds the modules.
+    The first of cc, gcc or clang on PATH; failing those, ``zig cc`` from a
+    standalone Zig on PATH (the official ziglang.org build, e.g. winget
+    ``zig.zig``) or from the ``ziglang`` wheel. Either is how a Windows checkout
+    with no toolchain builds the modules.
     """
     for name in ("cc", "gcc", "clang"):
         found = shutil.which(name)
         if found:
             return [found]
+    zig = shutil.which("zig")
+    if zig:
+        return [zig, "cc"]
     if _ziglang_available():
         return [sys.executable, "-m", "ziglang", "cc"]
     return None
@@ -2149,7 +2236,7 @@ def build_firmware_library(
     compiler = host_compiler_command()
     if compiler is None:
         raise RuntimeError(
-            "no host C compiler (cc, gcc, clang or the ziglang wheel) for the firmware modules"
+            "no host C compiler (cc, gcc, clang, zig or the ziglang wheel) for the firmware modules"
         )
     sources = tuple(firmware_dir / name for name in HOST_SOURCES)
     if out_dir is None:
@@ -2305,6 +2392,8 @@ __all__ = [
     "ShotCfg",
     "ShotInput",
     "Impact",
+    "FirePoint",
+    "FireRecord",
     "ImpactCfg",
     "ImpactClub",
     "Leave",

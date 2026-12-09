@@ -649,6 +649,18 @@ class IWR6843Radar:
         """
         return self._set_track_cfg_sub_mode(f"trackCfg ballSnr {snr:g}", refusal_ok=snr == 0.0)
 
+    def set_ball_fit_heights(self, radar_height_m: float, tee_ball_height_m: float) -> bool:
+        """``trackCfg fitGeom``: the antenna and resting-ball heights the board's
+        ball fit uses (firmware 1.0.5; 0 keeps a value's default).
+
+        Kept across ``triggerCfg`` and ``sensorStart``; the next ``triggerCfg``
+        applies it. False when firmware without it refuses it, for any values;
+        silence raises.
+        """
+        return self._set_track_cfg_sub_mode(
+            f"trackCfg fitGeom {radar_height_m:g} {tee_ball_height_m:g}", refusal_ok=True
+        )
+
     def set_radar_cal(self, args: tuple[float, ...]) -> bool:
         """``trackCfg cal``: the attitude and baseline zeros (``BoardCalibration.cal_args``).
 
@@ -720,9 +732,15 @@ class IWR6843Radar:
 
         Reads ``triggerLog result``; the packet lines are always printed (the
         last shot's, or all invalid), so ``ready=0`` on the first line is what
-        says there is no result yet.
+        says there is no result yet. The CLI answers at once: it does not wait
+        for the machine, so a read during the post-impact tail is ``ready=0``.
+
+        Raises UnsupportedCommand on an image whose CLI has no ``triggerLog``,
+        so a caller waiting for RESULT can stop instead of polling.
         """
         reply = self.cmd("triggerLog result", 3.0)
+        if "not recognized" in reply:
+            raise UnsupportedCommand("IWR6843 firmware has no triggerLog result")
         if " ready=1" not in reply:
             return None
         return parse_result_reply(reply)

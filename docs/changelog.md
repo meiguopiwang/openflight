@@ -8,6 +8,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The flashing guide shows which button is RESET:** the lower of the IWR6843LEVM's
+  two push buttons, with a drawing.
+- **IWR6843 firmware 1.0.5 ships in `firmware/releases/`.**
+  `openflight_iwr6843_v1.0.5.bin` (520,452 bytes, SHA-256 `0a2c9157...7d1d`)
+  carries the fire record, `trackCfg fitGeom` and the `grid_edge` limit report.
+  `flash_iwr6843.py` without an image now flashes the release
+  `firmware/VERSION` names, so it flashes 1.0.5 by default.
+- **IWR6843 firmware 1.0.5: a fire record with each self-trigger (#387).** At
+  the fire the board copies what it fired from: the rule (`range` or `leave`,
+  `crossing` or `end`), the frame, the destination and tee bins, the running
+  floor and threshold and the frames behind them, the trigger and impact
+  settings, the band, the detector's per-bin maximum and the club track's
+  points. Dumps become version 11 and carry it after the clutter map;
+  `triggerLog fire` prints it. The replay starts its trigger floor from it
+  instead of cold, so false triggers can be replayed. The host reads versions
+  up to 11; older dumps are unchanged. The session log's `iwr6843_capture`
+  entry keeps the record as `fire_record`, and the kiosk warns at startup when
+  the board runs firmware older than 1.0.5.
+- **A setup manifest next to the IWR6843 dumps (#383).** Each session that
+  saves dumps writes `manifest_<session id>.json` into the dump folder: the
+  tee and net ranges, the array depth, the radar and ball heights, the tilt
+  and its source, the IWR6843 and OPS243 firmware, the trigger settings, the
+  command line and the OpenFlight commit, plus copies of the calibration JSON
+  and the cfg. `not_measured` lists the values that were defaults, and the
+  kiosk warns about them at startup. The IWR6843 firmware version is now in
+  `session_start` too.
+- **IWR6843 firmware 1.0.5: the ball fit uses the measured mount heights.**
+  The board's ball-direction fit anchored the tee and mirrored the floor
+  reflection at a fixed 0.152 m antenna and 0.04 m ball, whatever the mount.
+  A new `trackCfg fitGeom <radarHeightM> <teeBallHeightM>` sets both (0 keeps
+  a value's default; 0.02-0.6 m otherwise). The kiosk sends the calibration's
+  radar height (or `--iwr6843-radar-height-m`) and `--iwr6843-ball-height-m`
+  at every start next to `trackCfg cal`, and logs them. Firmware before 1.0.5
+  refuses it; the kiosk then warns that the board keeps the defaults. The
+  replay's height tunables now start at 0.02 m, so a recessed 0.0525 m mount
+  is no longer skipped.
+- **IWR6843 firmware 1.0.5: which search limit a `grid_edge` ball fit hit.**
+  `triggerLog shot` now prints `why=grid_edge edge=vla_max` (or `vla_min`,
+  `hla_max`, `hla_min`, two at a corner). The limit points at the cause:
+  `vla_max` floor or net reflections, `vla_min` the tilt or mount heights,
+  `hla_*` walls, the azimuth calibration or the aim. The host replay's launch
+  summary and `evaluate_trajectory_reconstruction.py` report it too, so old
+  dumps can be sorted by limit. The result packet is unchanged.
+- **The IWR6843 antenna depth for another radar front.** The tee and net tapes
+  were turned into range with a fixed 30 mm array depth, measured on the
+  openflight-enclosure#12 radar front. On the enclosure repo's v1 front the
+  array sits about 16 mm deep, which on a 1.55 m tape moves the ball, the
+  self-trigger's watch bin, the tee band and the ball search one bin. Set
+  `array_depth_m` in this board's calibration JSON, or pass
+  `--iwr6843-array-depth-m` (kiosk) or `--array-depth-m` (`calibrate.py`,
+  `test_iwr_firmware.py`). The kiosk logs the depth and its source at startup
+  and in the session log, and the dump viewer reads it back.
+- **Calibration sessions without a sound detector.** `calibrate.py
+  --self-trigger` triggers on the IWR6843 firmware's club track and sends
+  `S!` to the OPS, as the kiosk's `--iwr6843-self-trigger` does, with the
+  kiosk's `--self-trigger-offset-m`, `--self-trigger-bin` and
+  `--self-trigger-snr` tuning, its 16-segment OPS pre-trigger and this
+  board's calibration on the board. It arms the board only once the OPS can
+  take `S!`. `--ops-baud` is new too, for an OPS243 wired to the Pi's UART.
+  Self-trigger builds can now run the calibration session.
 - **IWR6843 swing zone, in replay only.** `firmware/iwr6843/l3_zone.c`
   judges a club point against a corridor around the tee (along the target
   line, either side of it, between two heights) and names every limit it
@@ -32,6 +92,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which one it loaded.
 
 ### Fixed
+- **IWR6843 board tilt with an inclinometer.** The board was given only the
+  configured tilt at startup. With an inclinometer, the phone calibration
+  saves that tilt relative to the enclosure, so the board's own ball fit
+  placed the tee and the floor reflection with the enclosure's pitch missing.
+  The inclinometer now starts before the IWR6843, and the board is given the
+  effective tilt (configured tilt plus the inclinometer's stable startup
+  pitch). It is set once, like every board setting: restart the kiosk after
+  moving the rig. Each shot is corrected by what the enclosure moved since.
+- **The IWR6843 mount tilt from the phone or the calibration file is used
+  again (#397).** `--iwr6843-tilt-deg` defaulted to 10°, and a value on the
+  flag always wins, so the saved phone tilt and the calibration JSON's
+  `tilt_deg` were never applied. Tilt moves the launch angle 1:1: a unit
+  mounted at 12° read 2° off. The flag now has no default; unset, the kiosk
+  uses the phone's saved tilt, else the calibration file's.
+- **The self-trigger latency line measures what it says.** It logged
+  `Self-trigger impact -> S!` as the S! time minus the shot's
+  `impact_timestamp`, but that timestamp is the OPS capture's freeze, not
+  impact, so the line was S! -> OPS freeze with its sign flipped (about
+  -2 ms on every shot) and its late-trigger warning could never fire. It now
+  logs `[SERVER] S! -> OPS freeze: X ms` (positive: the OPS froze after S!)
+  and warns when the freeze lands past the OPS pre-trigger window. The value
+  is timestamp noise (0.3 +/- 3.6 ms, n=44, against 0.17 +/- 0.01 ms on the
+  OPS pin in the 2026-11-01 studio session), so it catches gross failures,
+  not latency.
+- **The calibration session keeps the kiosk's OPS pre-trigger.** With the
+  sound detector `calibrate.py` kept 12 of the OPS buffer's 32 segments before
+  the trigger while the kiosk keeps 16, so a calibration captured the ball
+  differently from the shots it calibrated. Both now take the split (16 for
+  the sound gate, 24 for the self-trigger) and the self-trigger flags from the
+  same code.
+- **The calibration session uses the kiosk's geometry.** `calibrate.py` took
+  `--tee-m` and `--net-m` as range from the array, while the kiosk takes the
+  same numbers as tapes from the enclosure front and adds the array's 30 mm
+  depth, so a calibration with the kiosk's numbers sat 30 mm short. It now
+  takes them as the kiosk does, and places the capture windows on the tee as
+  the kiosk does instead of using the cfg's fixed ones.
+- **Self-triggered shots get the board's launch angles and club path.** The
+  host read `triggerLog result` within milliseconds of the `Triggered`
+  notice, while the post-impact tail was still landing, so the board answered
+  `ready=0` and the shot had no onboard result: vertical launch fell back to
+  the estimate and horizontal launch and club path never showed. After a
+  self-trigger the host now reads the result again until it is ready, for at
+  most twice the cfg's post tail plus 100 ms from the notice (160 ms on the
+  default profile), and logs how long it took or, when it never came, the
+  shot machine's state. A sound-gate edge still reads once. The OPS `S!` is
+  sent before the wait and is not delayed. No firmware change.
+- **The IWR6843 guides flash the current firmware.** The flashing guide, the
+  operator guide and the firmware developer guide pointed at
+  `l3_dump_configurable_capture_20260818.bin`, an unversioned image whose
+  documented SHA-256 no longer matched the file. They now flash
+  `openflight_iwr6843_v1.0.4.bin` with its size and SHA-256, and the flashing
+  guide ends by checking the version with `openflight-firmware query`.
 - **IWR6843 `l3dump` now takes a self-trigger's own freeze.** It used to
   request a second freeze, restarting the post-impact tail, and left the
   trigger latched. The next `l3release` then timed out on a board that was
@@ -49,6 +161,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   offset is still uncalibrated.
 
 ### Changed
+- **IWR6843 array depth default 27 mm (was 30 mm).** `ARRAY_DEPTH_M` is now
+  the openflight-enclosure#12 radar front's CAD depth, as the setup drawing
+  shows; one taped unit read about 30 mm. Tee and net ranges come out 3 mm
+  shorter, which moves a bin only for tapes within 3 mm of a bin edge. A
+  board's `array_depth_m` or `--iwr6843-array-depth-m` still wins.
+- **Self-trigger OPS pre-trigger default is S#16 (was 24).** S#24 (102 ms
+  before `S!`, 34 ms after) dates from the old range gate and a 50 ms notice
+  poll. The OPS needs ~34 ms before the ball, and the latest fire chain (the
+  ball-leave fallback up to ~15 ms after launch, ~1 ms notice, and a measured
+  0.17 ms S! -> OPS freeze) is ~16 ms, so S#16 (68/68 ms) keeps ~18 ms of
+  margin and doubles the post-impact data for ball speed and spin; S#12 would
+  leave about none. Its 68 ms post window also covers more of the triggers
+  that fire 60-70 ms early, which S#24's 34 ms window missed. A lower
+  split is a later tuning step, once more test sessions are in.
+  The kiosk and the calibration session take it from one constant.
 - **The kiosk's IWR6843 launch angles come from the firmware.** Vertical and
   horizontal launch, club path and attack angle are the board's result packet,
   read after every capture whether it was self-triggered or sound-triggered.
@@ -1017,7 +1144,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known Limitations
 
 Deferred pending a session paired with a reference instrument. See
-[the IWR6843 operator guide](iwr6843/calibration.md#launch-angle-estimator-limitations).
+[the IWR6843 operator guide](iwr6843/test-sessions.md#launch-angle-estimator-limitations).
 
 - **The calibration tilt sweep cannot recommend a tilt.** It minimises
   `component_std_deg`, which is monotonic in tilt across the swept window, so

@@ -417,6 +417,8 @@ class LaunchSummary:
     angles_accepted: int = 0
     angle_rms_deg: float | None = None  # None when the direction fit kept no angles
     angle_why: str = "none"  # l3_ball_fit_why_name: why the angles are (not) valid
+    # The search limits a grid_edge fit sat on (fw.BALL_FIT_EDGE_NAMES), else ().
+    angle_edges: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -623,6 +625,9 @@ class ReplayResult:
     ball_track_frames: int = 0
     ball_track_frames_known: bool = False
     recovered_frames: tuple[int, ...] = ()  # frames the backward pass added at adoption
+    # The board's fire record from a version 11 dump (fire_record.parse_fire_record),
+    # when it fired; the replay's trigger floor started from it.
+    fire_record: dict | None = None
 
     @property
     def retain_windows(self) -> list[RetainSummary]:
@@ -731,6 +736,7 @@ def _launch_summary(launch: fw.Launch) -> LaunchSummary | None:
         angles_accepted=int(launch.anglesAccepted),
         angle_rms_deg=math.degrees(launch.angleRmsRad) if launch.anglesAccepted else None,
         angle_why=fw.BALL_FIT_WHY_NAMES[launch.angleWhy],
+        angle_edges=fw.ball_fit_edge_names(launch.angleEdges),
     )
 
 
@@ -965,6 +971,15 @@ def replay_dump(
         raise ValueError(f"the firmware rejects this trigger configuration: {config}")
     trig = fw.Trig()
     lib.l3_trig_init(ctypes.byref(trig), ctypes.byref(trig_cfg))
+    # The board's fire record (version 11): its running floor was built over
+    # seconds before the capture, which a cold replay re-learns from the first
+    # frame. Start from the floor it fired with instead (#387).
+    fire_record = meta.get("fire_record")
+    if fire_record is not None and not fire_record["valid"]:
+        fire_record = None
+    if fire_record is not None and fire_record["floor"] > 0.0:
+        trig.floor = fire_record["floor"]
+        trig.frames = fire_record["trig_frames"]
 
     track_cfg = fw.TrackCfg()
     lib.l3_track_cfg_defaults(ctypes.byref(track_cfg))
@@ -1473,6 +1488,7 @@ def replay_dump(
         config=config,
         frames=frames,
         points=points,
+        fire_record=fire_record,
         fired_frame=fired_frame,
         impact_timestamp_us=int(impact.impactTimestampUs) if impact.fired else None,
         delivery=_delivery_summary(delivery),
@@ -2389,11 +2405,12 @@ def _launch_line(result: ReplayResult) -> str:
         return "launch: none"
     hla = "-" if launch.hla_deg is None else f"{launch.hla_deg:+.1f} deg"
     vla = "-" if launch.vla_deg is None else f"{launch.vla_deg:+.1f} deg"
+    edge = f" edge={'+'.join(launch.angle_edges)}" if launch.angle_edges else ""
     return (
         f"launch: {launch.points} points, ball speed {launch.speed_mps:.1f} m/s "
         f"(radial {launch.radial_speed_mps:.1f}), hla {hla}, vla {vla}, "
         f"residual {1000 * launch.residual_m:.1f} mm, confidence {launch.confidence:.2f}, "
-        f"why={launch.angle_why} angles={launch.angles_accepted}"
+        f"why={launch.angle_why}{edge} angles={launch.angles_accepted}"
     )
 
 

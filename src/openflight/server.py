@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, List, NamedTuple, Optional
@@ -24,6 +24,7 @@ from flask import Flask, Response, jsonify, request, send_file, send_from_direct
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
+from . import __version__
 from .ballistics import resolve_launch, simulate
 from .ble.protocol import (
     FEATURES as PHONE_FEATURES,
@@ -36,6 +37,7 @@ from .ble.protocol import (
     encode_shot_event,
     stable_shot_event_id,
 )
+from .capture_manifest import build_capture_manifest, git_commit, write_capture_manifest
 from .clubs import ClubType
 from .clubs.physics import (
     SHOT_SIMULATION_DEFAULTS,
@@ -68,7 +70,11 @@ from .phone_orientation import (
 )
 from .power import SUPPORTED_BATTERY_PROVIDERS, PowerMonitor, PowerStatus
 from .profiles import ProfileStore
-from .rolling_buffer.monitor import estimate_carry_with_spin, get_optimal_spin_for_ball_speed
+from .rolling_buffer.monitor import (
+    estimate_carry_with_spin,
+    get_optimal_spin_for_ball_speed,
+    ops_pre_trigger_segments,
+)
 from .session_logger import get_session_logger, init_session_logger, log_session_error
 from .shot_stream import SSE_MIMETYPE, ShotStreamBroker, ShotStreamFull
 from .sim import (
@@ -978,6 +984,37 @@ def _kld7_angle_log_payload(
     return payload
 
 
+def _write_iwr6843_capture_manifest(session_logger, ops: dict | None) -> Path | None:
+    """Write the session's setup next to its IWR6843 dumps (#383).
+
+    Only when dumps are saved. A failure is logged, never raised: a manifest
+    must not stop a session from starting.
+    """
+    if not iwr6843_runtime_config.get("raw_dump_saved") or session_logger is None:
+        return None
+    try:
+        manifest = build_capture_manifest(
+            session_id=session_logger.session_id,
+            session_log=session_logger.session_path,
+            app_version=__version__,
+            git_commit=git_commit(),
+            argv=sys.argv,
+            iwr6843=iwr6843_runtime_config,
+            ops=ops,
+        )
+        path = write_capture_manifest(iwr6843_runtime_config["output_dir"], manifest)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        logger.warning("[SERVER] Could not write the IWR6843 capture manifest: %s", error)
+        return None
+    logger.info("[SERVER] IWR6843 capture manifest: %s", path)
+    if manifest["not_measured"]:
+        logger.warning(
+            "[SERVER] Not measured for this setup (defaults used): %s",
+            ", ".join(manifest["not_measured"]),
+        )
+    return path
+
+
 def _session_start_config() -> dict:
     """Return hardware configuration recorded at session start."""
     config = radar_config.copy()
@@ -1413,22 +1450,26 @@ def init_camera_capture(
 
 # The self-trigger defaults live with SelfTriggerConfig in iwr6843.monitor so
 # the hardware check suite and the watch script arm the same way.
-# OPS rolling-buffer split (S#n of 32 segments, ~4.27 ms each at 30 ksps).
-# The self-trigger reaches the OPS as S! a few ms to tens of ms after impact,
-# so keep more of the buffer before the request than the sound gate needs.
-_DEFAULT_OPS_PRE_TRIGGER_SEGMENTS = 16
-_SELF_TRIGGER_OPS_PRE_TRIGGER_SEGMENTS = 24
+# The OPS pre-trigger split (16 = 50/50 for both the sound gate and the
+# self-trigger) comes from rolling_buffer.monitor.ops_pre_trigger_segments,
+# shared with the calibration session; the self-trigger's default and its
+# reasoning are SELF_TRIGGER_OPS_PRE_TRIGGER_SEGMENTS in iwr6843.monitor.
 _OPS_BUFFER_SEGMENTS = 32
 _OPS_BUFFER_SAMPLES = 4096
 
 
-def _iwr6843_tee_range_m(args) -> float:
+def _iwr6843_tee_range_m(args, array_depth_m: float | None = None) -> float:
     """Antenna-to-tee range: the tape reading from the enclosure face plus the
-    array's depth behind it. The firmware, the capture windows and the shot
-    geometry all work in range from the antenna."""
-    from .iwr6843.calibration import antenna_range_m  # pylint: disable=import-outside-toplevel
+    array's depth behind it (None: ARRAY_DEPTH_M). The firmware, the capture
+    windows and the shot geometry all work in range from the antenna."""
+    from .iwr6843.calibration import (  # pylint: disable=import-outside-toplevel
+        ARRAY_DEPTH_M,
+        antenna_range_m,
+    )
 
-    return antenna_range_m(args.iwr6843_tee_m)
+    return antenna_range_m(
+        args.iwr6843_tee_m, ARRAY_DEPTH_M if array_depth_m is None else array_depth_m
+    )
 
 
 def _iwr6843_calibration_path(args) -> str:
@@ -1442,62 +1483,35 @@ def _iwr6843_calibration_path(args) -> str:
     return str(resolve_calibration_path(args.iwr6843_cal))
 
 
-def _self_trigger_config(args) -> "SelfTriggerConfig | None":
+def _self_trigger_config(
+    args, array_depth_m: float | None = None
+) -> "SelfTriggerConfig | None":
     """--iwr6843-self-trigger turns the firmware trigger on; the rest only tunes it.
 
     Raises ValueError for tuning flags without the switch, so a partial
     command line cannot silently change which trigger drives the shot.
     """
-    from .iwr6843.monitor import (
-        SELF_TRIGGER_DEFAULT_OFFSET_M,
-        SELF_TRIGGER_DEFAULT_SNR,
-        SelfTriggerConfig,
-        check_first_window_bin,
-        self_trigger_bin,
+    from .iwr6843.monitor import (  # pylint: disable=import-outside-toplevel
+        self_trigger_from_flags,
     )
 
-    tuning = [
-        flag
-        for flag, value in (
-            ("--iwr6843-self-trigger-bin", args.iwr6843_self_trigger_bin),
-            ("--iwr6843-self-trigger-snr", args.iwr6843_self_trigger_snr),
-            ("--iwr6843-self-trigger-offset-m", args.iwr6843_self_trigger_offset_m),
-        )
-        if value is not None
-    ]
-    if not args.iwr6843_self_trigger:
-        if tuning:
-            raise ValueError(f"{', '.join(tuning)} requires --iwr6843-self-trigger")
-        return None
-    offset_m = args.iwr6843_self_trigger_offset_m
-    bin_index = args.iwr6843_self_trigger_bin
-    if bin_index is None:
-        bin_index = self_trigger_bin(
-            args.iwr6843_tee_m,
-            args.iwr6843_config,
-            offset_m=SELF_TRIGGER_DEFAULT_OFFSET_M if offset_m is None else offset_m,
-        )
-    elif offset_m is not None:
-        raise ValueError(
-            "--iwr6843-self-trigger-offset-m moves the default bin; "
-            "it cannot be combined with --iwr6843-self-trigger-bin"
-        )
-    else:
-        check_first_window_bin(bin_index, args.iwr6843_config, f"self-trigger bin {bin_index}")
-    snr = args.iwr6843_self_trigger_snr
-    return SelfTriggerConfig(
-        tee_bin=bin_index,
-        snr=SELF_TRIGGER_DEFAULT_SNR if snr is None else snr,
+    return self_trigger_from_flags(
+        enabled=args.iwr6843_self_trigger,
+        tee_from_front_m=args.iwr6843_tee_m,
+        config_path=args.iwr6843_config,
+        bin_index=args.iwr6843_self_trigger_bin,
+        offset_m=args.iwr6843_self_trigger_offset_m,
+        snr=args.iwr6843_self_trigger_snr,
+        flag="--iwr6843-self-trigger",
+        array_depth_m=array_depth_m,
     )
 
 
 def _ops_pre_trigger_segments(args) -> int:
     """Explicit --sound-pre-trigger wins; otherwise the trigger source decides."""
-    if args.sound_pre_trigger is not None:
-        return args.sound_pre_trigger
-    if args.iwr6843_self_trigger:
-        return _SELF_TRIGGER_OPS_PRE_TRIGGER_SEGMENTS
-    return _DEFAULT_OPS_PRE_TRIGGER_SEGMENTS
+    return ops_pre_trigger_segments(
+        args.sound_pre_trigger, self_trigger=args.iwr6843_self_trigger
+    )
 
 
 def _ops_trigger_kwargs(args) -> dict:
@@ -1555,8 +1569,15 @@ def init_iwr6843(
     tee_band_bins: float | None = None,
     ball_snr: float | None = None,
     veto_no_ball: bool = False,
+    array_depth_m: float | None = None,
+    array_depth_source: str = "default",
 ) -> bool:
     """Initialize GPIO-triggered TI capture and the frozen LCMF-v1 estimator.
+
+    ``array_depth_m`` is the antenna array's depth behind the enclosure front
+    that turns the tee and net tapes into ranges (None: ARRAY_DEPTH_M, the
+    openflight-enclosure#12 radar front's); ``array_depth_source`` says where
+    it came from (flag, calibration or default) for the log.
 
     ``full_capture`` transfers every stored sample instead of selected cells:
     a diagnostic mode, about 7 s per shot on the default profile.
@@ -1591,10 +1612,19 @@ def init_iwr6843(
         antenna_range_m,
     )
 
+    if array_depth_m is None:
+        array_depth_m = ARRAY_DEPTH_M
     tee_from_front_m = tee_range_m
-    tee_range_m = antenna_range_m(tee_from_front_m)
+    tee_range_m = antenna_range_m(tee_from_front_m, array_depth_m)
     net_from_front_m = net_range_m
-    net_range_m = None if net_from_front_m is None else antenna_range_m(net_from_front_m)
+    net_range_m = (
+        None if net_from_front_m is None else antenna_range_m(net_from_front_m, array_depth_m)
+    )
+    logger.info(
+        "[IWR6843] Antenna array %.1f mm behind the enclosure front (%s)",
+        array_depth_m * 1000.0,
+        array_depth_source,
+    )
     try:
         from .iwr6843 import Calibration
         from .iwr6843.board_calibration import BoardCalibration
@@ -1635,6 +1665,20 @@ def init_iwr6843(
             calibration.meta["radar_height_m"] = radar_height_m
 
         board_calibration = BoardCalibration.from_calibration(calibration)
+        # With an inclinometer the configured tilt is relative to the
+        # enclosure; the board's fit needs the tilt it sits at. Set once, like
+        # every board setting: a restart picks up a moved enclosure.
+        enclosure_pitch_deg = _startup_enclosure_pitch_deg()
+        if enclosure_pitch_deg is not None:
+            board_calibration = replace(
+                board_calibration, pitch_deg=board_calibration.pitch_deg + enclosure_pitch_deg
+            )
+            logger.info(
+                "[IWR6843] Board tilt %.2f deg: configured %.2f + enclosure %+.2f (inclinometer)",
+                board_calibration.pitch_deg,
+                math.degrees(calibration.tilt_rad),
+                enclosure_pitch_deg,
+            )
         capture_monitor = IWR6843CaptureMonitor(
             config_path=config_path,
             output_dir=output_dir,
@@ -1689,19 +1733,25 @@ def init_iwr6843(
         onboard_tracking = capture_monitor.onboard_tracking
         if ball_detector != "off":
             _start_iwr6843_ball_detector(capture_monitor, ball_detector, setup_poll_s)
+        firmware_version = getattr(capture_monitor, "firmware_version", None)
         iwr6843_runtime_config = {
             "enabled": True,
             "estimator": "lcmf_v1",
             "port": capture_monitor.port,
+            # What the board reported at start; None for firmware without "version".
+            "firmware": asdict(firmware_version) if firmware_version is not None else None,
             "config": str(config_path),
             "calibration": str(calibration_path),
             "trigger_pin_bcm": trigger_pin,
             "tee_slant_range_m": tee_from_front_m,
-            "array_depth_m": ARRAY_DEPTH_M,
+            "array_depth_m": array_depth_m,
+            "array_depth_source": array_depth_source,
             "tee_band_bins": tee_band_bins,
             "ball_snr": ball_snr,
             "veto_no_ball": veto_no_ball,
             "board_calibration": board_calibration.to_dict(),
+            "board_tilt_deg": board_calibration.pitch_deg,
+            "board_tilt_enclosure_pitch_deg": enclosure_pitch_deg,
             "net_range_m": net_from_front_m,
             "flight": flight,
             "self_trigger": (
@@ -1893,12 +1943,6 @@ def init_inclinometer(
             f"(raw pitch {snapshot.raw_pitch_deg:+.2f}deg, "
             f"calibrated {snapshot.calibrated_pitch_deg:+.2f}deg)"
         )
-        if iwr6843_runtime is not None:
-            configured_tilt, effective_tilt = _iwr_tilt_for_pitch(snapshot.calibrated_pitch_deg)
-            print(
-                f"IWR6843 tilt: configured {configured_tilt:.2f}deg, "
-                f"effective {effective_tilt:.2f}deg"
-            )
         return True
     except Exception as error:  # pylint: disable=broad-exception-caught
         if service is not None:
@@ -3387,6 +3431,29 @@ def _iwr_tilt_for_pitch(calibrated_pitch_deg: float | None) -> tuple[float | Non
     return configured_tilt, configured_tilt + calibrated_pitch_deg
 
 
+def _startup_enclosure_pitch_deg() -> float | None:
+    """The inclinometer's stable pitch as the IWR starts, None without one."""
+    if inclinometer_service is None:
+        return None
+    selection = inclinometer_service.snapshot_for_impact(time.time())
+    if selection.snapshot is None:
+        logger.warning(
+            "[IWR6843] Inclinometer not stable at startup (%s): the board keeps the "
+            "configured tilt; shots are still corrected",
+            selection.status,
+        )
+        return None
+    return float(selection.snapshot.calibrated_pitch_deg)
+
+
+def _iwr6843_board_tilt_deg() -> float | None:
+    """The pitch the board was started with (trackCfg cal)."""
+    monitor = getattr(iwr6843_runtime, "capture_monitor", None)
+    board = getattr(monitor, "board_calibration", None)
+    pitch = getattr(board, "pitch_deg", None)
+    return None if pitch is None else float(pitch)
+
+
 def _snapshot_inclinometer_for_shot(shot: Shot) -> None:
     """Attach the stable pre-impact enclosure orientation used by this shot."""
     if inclinometer_service is None or shot.mode == "mock":
@@ -3406,6 +3473,9 @@ def _snapshot_inclinometer_for_shot(shot: Shot) -> None:
                 "effective_iwr_tilt_deg": round(effective_tilt, 3),
             }
         )
+        board_tilt = _iwr6843_board_tilt_deg()
+        if board_tilt is not None:
+            data["board_iwr_tilt_deg"] = round(board_tilt, 3)
         logger.info(
             "[SERVER] Inclinometer pitch: raw %+.2fdeg, calibrated %+.2fdeg, "
             "IWR tilt %.2fdeg (age %.0fms)",
@@ -3421,10 +3491,19 @@ def _snapshot_inclinometer_for_shot(shot: Shot) -> None:
 
 
 def _check_self_trigger_latency(shot: Shot, capture) -> None:
-    """Warn when the self-trigger S! lands after the OPS pre-trigger window.
+    """Log how long after S! the OPS froze its buffer; warn past the pre-trigger.
 
     In self-trigger mode the capture's trigger time is when the host read
-    the firmware notice and sent S!, so impact -> S! is the OPS budget used.
+    the firmware notice and sent S!. The shot's ``impact_timestamp`` is the
+    OPS capture's trigger time (its clock-synced freeze, or inferred from the
+    first byte), not impact, so their difference is S! -> OPS freeze (positive:
+    the OPS froze after S!), not impact -> S!. A freeze later than the
+    pre-trigger window after S! leaves the impact outside the buffer.
+
+    The number is timestamp noise, not a latency measurement: in the
+    2026-11-01 studio session this line read 0.3 +/- 3.6 ms (n=44) while the
+    OPS J3 pin showed 0.17 +/- 0.01 ms. The pin is the measurement; this line
+    only catches a gross failure (a freeze tens of ms late).
     """
     if (
         iwr6843_runtime is None
@@ -3435,16 +3514,16 @@ def _check_self_trigger_latency(shot: Shot, capture) -> None:
         return
     segments = getattr(getattr(monitor, "trigger", None), "pre_trigger_segments", None)
     sample_rate_ksps = getattr(monitor, "sample_rate_ksps", None)
-    latency_ms = (capture.trigger_timestamp - shot.impact_timestamp) * 1000.0
+    freeze_ms = (shot.impact_timestamp - capture.trigger_timestamp) * 1000.0
     if segments is None or not sample_rate_ksps:
-        logger.info("[SERVER] Self-trigger impact -> S!: %.1f ms", latency_ms)
+        logger.info("[SERVER] S! -> OPS freeze: %.1f ms", freeze_ms)
         return
     buffer_ms = _OPS_BUFFER_SAMPLES / sample_rate_ksps
     budget_ms = segments / _OPS_BUFFER_SEGMENTS * buffer_ms
-    log = logger.warning if latency_ms > budget_ms else logger.info
+    log = logger.warning if freeze_ms > budget_ms else logger.info
     log(
-        "[SERVER] Self-trigger impact -> S!: %.1f ms (OPS pre-trigger %.1f ms)",
-        latency_ms,
+        "[SERVER] S! -> OPS freeze: %.1f ms (OPS pre-trigger %.1f ms)",
+        freeze_ms,
         budget_ms,
     )
 
@@ -3653,20 +3732,21 @@ def _launch_angle_withheld(metric) -> str | None:
 
 
 def _onboard_tilt_correction_deg(shot: Shot) -> float:
-    """Effective minus configured IWR tilt for this shot, 0 without an applied snapshot.
+    """Effective minus the board's IWR tilt for this shot, 0 without an applied snapshot.
 
-    The board measured with the configured tilt (BoardCalibration pitch), and
-    tilt adds to every elevation, so the difference adds to vertical launch
-    and angle of attack.
+    The board measured with the tilt it was started with (BoardCalibration
+    pitch: the configured tilt plus the enclosure's startup pitch), else the
+    configured tilt. Tilt adds to every elevation, so the difference adds to
+    vertical launch and angle of attack.
     """
     data = shot.inclinometer
     if not data or not data.get("applied"):
         return 0.0
     effective = data.get("effective_iwr_tilt_deg")
-    configured = data.get("configured_iwr_tilt_deg")
-    if effective is None or configured is None:
+    board = data.get("board_iwr_tilt_deg", data.get("configured_iwr_tilt_deg"))
+    if effective is None or board is None:
         return 0.0
-    return float(effective) - float(configured)
+    return float(effective) - float(board)
 
 
 def _apply_onboard_metrics(shot: Shot, onboard, *, azimuth_offset_deg: float) -> None:
@@ -3844,6 +3924,7 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                 temperature_report=(
                     getattr(capture, "temperature_report", None) if capture is not None else None
                 ),
+                fire_record=getattr(capture, "fire_record", None),
             )
 
         _check_self_trigger_latency(shot, capture)
@@ -5306,6 +5387,17 @@ def start_monitor(
             mode="swing-speed" if swing_speed_mode else ("mock" if mock else "rolling-buffer"),
             trigger_type=None if swing_speed_mode or mock else trigger_type,
         )
+        _write_iwr6843_capture_manifest(
+            session_logger,
+            (
+                {
+                    "firmware": radar_info.get("Version"),
+                    "baud": getattr(getattr(monitor, "radar", None), "baud", None),
+                }
+                if radar_info
+                else None
+            ),
+        )
         if not mock and radar_info:
             session_logger.log_connection(
                 device="ops243",
@@ -5887,6 +5979,19 @@ def _add_iwr6843_tee_band_argument(parser):
     )
 
 
+def _add_iwr6843_tilt_argument(parser):
+    """Add the mount tilt. No default (#397): a default always wins in
+    _resolve_iwr_mount_tilt, so the saved phone tilt and the calibration file's
+    tilt_deg were never used."""
+    parser.add_argument(
+        "--iwr6843-tilt-deg",
+        type=float,
+        default=None,
+        help="Mount tilt in degrees. Unset: the saved phone calibration, else the "
+        "calibration file's tilt_deg",
+    )
+
+
 def _add_iwr6843_ball_snr_argument(parser):
     """Add the firmware ball tracker's snr, apart from the trigger's."""
     parser.add_argument(
@@ -6181,7 +6286,7 @@ def main():
         default=None,
         help=(
             "Pre-trigger segments S#n, 0-32 "
-            "(default: 16 = 50/50 split, 24 with --iwr6843-self-trigger; "
+            "(default: 16 = 50/50 split, also with --iwr6843-self-trigger; "
             "each segment ~4.27ms at 30ksps)"
         ),
     )
@@ -6326,6 +6431,15 @@ def main():
         "The array's depth behind the front is added internally "
         f"(default: {DEFAULT_TEE_RANGE_M}, minimum: {MIN_TEE_RANGE_M})",
     )
+    parser.add_argument(
+        "--iwr6843-array-depth-m",
+        type=float,
+        default=None,
+        help="Depth in metres of the IWR6843 antenna array behind the enclosure front, "
+        "added to --iwr6843-tee-m and --iwr6843-net-m (default: this board's calibration "
+        "array_depth_m, else 0.027, the openflight-enclosure#12 radar front's CAD; "
+        "about 0.016 on the enclosure repo's v1 front)",
+    )
     _add_iwr6843_tee_band_argument(parser)
     _add_iwr6843_ball_snr_argument(parser)
     parser.add_argument(
@@ -6344,14 +6458,7 @@ def main():
         help="net clamps tracks at the net. range or course keeps returns past it "
         "and records the late-window looks (default: net)",
     )
-    from .iwr6843.calibration import DEFAULT_PITCH_DEG  # pylint: disable=import-outside-toplevel
-
-    parser.add_argument(
-        "--iwr6843-tilt-deg",
-        type=float,
-        default=DEFAULT_PITCH_DEG,
-        help=f"Mount tilt in degrees (default: {DEFAULT_PITCH_DEG:g}; overrides the cal JSON)",
-    )
+    _add_iwr6843_tilt_argument(parser)
     parser.add_argument(
         "--iwr6843-radar-height-m",
         type=float,
@@ -6571,8 +6678,24 @@ def main():
                 check_ball_snr(args.iwr6843_ball_snr)
             except ValueError as error:
                 parser.error(f"--iwr6843-ball-snr must be {str(error).split('must be ', 1)[1]}")
+    iwr6843_array_depth_m, iwr6843_array_depth_source = None, "default"
+    if args.iwr6843_array_depth_m is not None and not args.iwr6843:
+        parser.error("--iwr6843-array-depth-m requires --iwr6843")
+    if args.iwr6843:
+        from .iwr6843.calibration import (  # pylint: disable=import-outside-toplevel
+            resolve_array_depth_m,
+        )
+
+        try:
+            iwr6843_array_depth_m, iwr6843_array_depth_source = resolve_array_depth_m(
+                args.iwr6843_array_depth_m, _iwr6843_calibration_path(args)
+            )
+        except ValueError as error:
+            parser.error(f"--iwr6843-array-depth-m or the calibration's array_depth_m: {error}")
     try:
-        self_trigger_config = _self_trigger_config(args) if args.iwr6843 else None
+        self_trigger_config = (
+            _self_trigger_config(args, iwr6843_array_depth_m) if args.iwr6843 else None
+        )
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if args.iwr6843_self_trigger and not args.iwr6843:
@@ -6758,6 +6881,15 @@ def main():
                 print("Impact-aware camera shot analysis: ENABLED")
             startup_status.ready("camera", "High-speed camera connected")
 
+    # Before the IWR: its startup gives the board the enclosure's pitch.
+    if args.inclinometer:
+        startup_status.start("inclinometer", "Connecting inclinometer")
+        if not init_inclinometer(offsets=inclinometer_offsets):
+            print("WARNING: Inclinometer unavailable; continuing with configured IWR6843 tilt")
+            startup_status.skip("inclinometer", "Inclinometer unavailable; continuing")
+        else:
+            startup_status.ready("inclinometer", "Inclinometer connected")
+
     if args.iwr6843:
         startup_status.start("ti", "Connecting TI radar")
         iwr_output_dir = (
@@ -6798,9 +6930,13 @@ def main():
             tee_band_bins=args.iwr6843_tee_band_bins,
             ball_snr=args.iwr6843_ball_snr,
             veto_no_ball=args.iwr6843_veto_no_ball,
+            array_depth_m=iwr6843_array_depth_m,
+            array_depth_source=iwr6843_array_depth_source,
         ):
             calibration = iwr6843_runtime.calibration
-            ball_speed_correction_distance_ft = _iwr6843_tee_range_m(args) * 3.28084
+            ball_speed_correction_distance_ft = (
+                _iwr6843_tee_range_m(args, iwr6843_array_depth_m) * 3.28084
+            )
             ball_speed_correction_ball_above_radar_ft = (
                 calibration.tee_ball_height_m - calibration.radar_height_m
             ) * 3.28084
@@ -6820,14 +6956,6 @@ def main():
             print("ERROR: IWR6843 requested but failed to initialize. Exiting.")
             _cleanup_hardware_for_shutdown()
             sys.exit(1)
-
-    if args.inclinometer:
-        startup_status.start("inclinometer", "Connecting inclinometer")
-        if not init_inclinometer(offsets=inclinometer_offsets):
-            print("WARNING: Inclinometer unavailable; continuing with configured IWR6843 tilt")
-            startup_status.skip("inclinometer", "Inclinometer unavailable; continuing")
-        else:
-            startup_status.ready("inclinometer", "Inclinometer connected")
 
     # Initialize K-LD7 angle radars (if enabled)
     if args.kld7:

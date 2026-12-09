@@ -713,6 +713,19 @@ def test_shot_result_parses_the_packet_only_once_the_machine_reached_result(monk
     assert radar.shot_result() is None
 
 
+def test_shot_result_on_firmware_without_triggerlog_is_unsupported(monkeypatch):
+    """Not ready=0 but no command: a caller waiting for RESULT can stop at once."""
+    from openflight.iwr6843.driver import UnsupportedCommand
+
+    radar = IWR6843Radar.__new__(IWR6843Radar)
+    monkeypatch.setattr(
+        radar, "cmd", lambda *_args, **_kwargs: "'triggerLog' not recognized as a CLI command\n"
+    )
+
+    with pytest.raises(UnsupportedCommand):
+        radar.shot_result()
+
+
 def test_set_tee_band_sends_the_track_cfg_sub_mode(monkeypatch):
     """The tee band rides trackCfg: the firmware CLI table is at CLI_MAX_CMD."""
     radar = IWR6843Radar.__new__(IWR6843Radar)
@@ -839,7 +852,8 @@ def test_set_radar_cal_and_elements_send_the_track_cfg_sub_modes(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "reply", ["Error: trackCfg <loopPeriodS> ...\n", "'trackCfg' is not recognized as a CLI command\n"]
+    "reply",
+    ["Error: trackCfg <loopPeriodS> ...\n", "'trackCfg' is not recognized as a CLI command\n"],
 )
 def test_calibration_refused_by_old_firmware_returns_false_for_any_values(monkeypatch, reply):
     radar = IWR6843Radar.__new__(IWR6843Radar)
@@ -857,3 +871,30 @@ def test_calibration_on_a_silent_board_fails(monkeypatch):
         radar.set_elements((0.28,) + (0.0,) * 7, (0.95,) + (1.0,) * 7)
     with pytest.raises(RuntimeError, match="did not acknowledge"):
         radar.set_radar_cal((10.4, 0, 0, 0, 0, 0.066))
+
+
+def test_set_ball_fit_heights_sends_the_track_cfg_sub_mode(monkeypatch):
+    radar = IWR6843Radar.__new__(IWR6843Radar)
+    calls = []
+    monkeypatch.setattr(radar, "cmd", lambda command, window: calls.append(command) or "Done\n")
+
+    assert radar.set_ball_fit_heights(0.0525, 0.061) is True
+
+    assert calls == ["trackCfg fitGeom 0.0525 0.061"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["Error: trackCfg <loopPeriodS> ...\n", "'trackCfg' is not recognized as a CLI command\n"],
+)
+def test_ball_fit_heights_refused_by_firmware_before_1_0_5_return_false(monkeypatch, reply):
+    radar = IWR6843Radar.__new__(IWR6843Radar)
+    monkeypatch.setattr(radar, "cmd", lambda *_a, **_k: reply)
+    assert radar.set_ball_fit_heights(0.0525, 0.061) is False
+
+
+def test_ball_fit_heights_on_a_silent_board_fail(monkeypatch):
+    radar = IWR6843Radar.__new__(IWR6843Radar)
+    monkeypatch.setattr(radar, "cmd", lambda *_a, **_k: "")
+    with pytest.raises(RuntimeError, match="did not acknowledge"):
+        radar.set_ball_fit_heights(0.0525, 0.061)

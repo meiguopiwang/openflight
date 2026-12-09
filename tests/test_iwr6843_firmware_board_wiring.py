@@ -96,11 +96,12 @@ def test_pre_impact_club_targets_come_from_the_club_span_short_of_a_valid_band()
 
 def test_the_dump_carries_the_clutter_map_after_the_temperature_report():
     """Version 10 (dump_format.h, dump.py): the map follows the temperature
-    report, header then means, spreads and update counts, only with one."""
+    report, header then means, spreads and update counts, only with one.
+    Version 11 (firmware 1.0.5) keeps it and adds the fire record after it."""
     match = re.search(r"int32_t l3_cli_dump\([^)]*\)\s*\{(.*?)\n\}", SOURCE, re.S)
     assert match, "l3_cli_dump (a CLI handler, not static)"
     dump = match.group(1)
-    version = dump.index("h.version = L3_DUMP_VERSION_CLUTTER;")
+    version = dump.index("h.version = L3_DUMP_VERSION_FIRE;")
     temperature = dump.index(
         "UART_writePolling(gDataUart, (uint8_t *)&tempReport, sizeof(tempReport));"
     )
@@ -563,3 +564,110 @@ def test_the_clubs_claim_reaches_the_ball_history_after_the_club_follow():
     assert "gClubTrack.lastTargetIndex" in ball_track[note : note + 120]
     between = ball_track[club:note]
     assert "l3_ball_track_update_joint" not in between and between.count(";") == 1
+
+
+def test_ball_fit_heights_are_a_track_cfg_sub_mode():
+    """firmware 1.0.5: the board's ball fit takes the measured antenna and ball
+    heights instead of its 0.152 m / 0.04 m defaults."""
+    track_cfg = body("l3_cli_trackCfg")
+    assert 'strcmp(argv[1], "fitGeom") == 0' in track_cfg
+    assert "return l3_cli_trackCfgFitGeom(argc, argv);" in track_cfg
+    handler = body("l3_cli_trackCfgFitGeom")
+    assert "l3_parseFloats(argc, argv, 2, 2U, values) != 0" in handler
+    # 0 keeps a value's default; otherwise inside the limits. NaN refused.
+    assert "!(values[i] == 0.0F ||" in handler
+    assert "gFitRadarHeightM = values[0];" in handler
+    assert "gFitTeeBallHeightM = values[1];" in handler
+    assert "static float               gFitRadarHeightM;" in SOURCE
+    assert "static float               gFitTeeBallHeightM;" in SOURCE
+
+
+def test_the_ball_fit_heights_survive_the_ball_track_reset():
+    """The ball track config is reset to its defaults on every triggerCfg: the
+    kept heights go on top of the reset and before the track copies it."""
+    reset = SOURCE.index("l3_ball_track_cfg_defaults(&gBallTrackCfg);")
+    init = SOURCE.index("l3_ball_track_init(&gBallTrack, &gBallTrackCfg);", reset)
+    between = SOURCE[reset:init]
+    assert "gBallTrackCfg.fit.radarHeightM = gFitRadarHeightM;" in between
+    assert "gBallTrackCfg.fit.teeBallHeightM = gFitTeeBallHeightM;" in between
+
+
+def test_the_firmware_height_limits_are_the_tunables_bounds():
+    from openflight.iwr6843 import tunables
+
+    low = float(re.search(r"#define L3_FIT_GEOM_MIN_M ([0-9.]+)F", SOURCE).group(1))
+    high = float(re.search(r"#define L3_FIT_GEOM_MAX_M ([0-9.]+)F", SOURCE).group(1))
+    for name in ("ball.fit.radarHeightM", "ball.fit.teeBallHeightM"):
+        tunable = tunables.BY_NAME[name]
+        assert (tunable.low, tunable.high) == (low, high), name
+
+
+# --- the fire record (#387, firmware 1.0.5) -----------------------------------------
+
+
+def _dump_body() -> str:
+    match = re.search(r"int32_t l3_cli_dump\([^)]*\)\s*\{(.*?)\n\}", SOURCE, re.S)
+    assert match
+    return match.group(1)
+
+
+def test_the_fire_record_is_taken_when_the_self_trigger_fires():
+    """Inside if (fired): after the notice and the delivery, before the shot
+    machine moves on, from the state that fired."""
+    self_trigger = body("l3_considerSelfTrigger")
+    fired = self_trigger.index("if (fired) {")
+    delivery = self_trigger.index("(void)l3_track_delivery(&gClubTrack, 8U, &gDelivery);", fired)
+    take = self_trigger.index("l3_fire_record_take(&gFireRecord,", fired)
+    shot = self_trigger.index("l3_shotObserve(teeBin, fired, impactUs);", fired)
+    assert delivery < take < shot
+    call = self_trigger[take : self_trigger.index(";", take)]
+    assert "ranged ? L3_FIRE_SOURCE_RANGE : L3_FIRE_SOURCE_LEAVE" in call
+    for argument in ("gPreFramesCaptured", "teeBin", "&gTrig", "&gClubTrack", "&gRangeImpact",
+                     "&gLeave", "&gBand"):
+        assert argument in call, argument
+
+
+def test_the_fire_record_lives_in_hs_ram_and_is_cleared_at_start_and_rearm():
+    assert "static l3_fire_record_t   gFireRecord L3_HSRAM_DIAG;" in SOURCE
+    assert "l3_fire_record_clear(&gFireRecord);" in body("l3_trigRearm")
+    init = SOURCE.index("memset(&gTiming, 0, sizeof(gTiming));")
+    assert "l3_fire_record_clear(&gFireRecord);" in SOURCE[init : init + 300]
+
+
+def test_the_dump_carries_the_fire_record_after_the_clutter_map():
+    """Version 11: the record follows the map's update counts, always (valid=0
+    when the board did not fire, as on a GPIO edge)."""
+    dump = _dump_body()
+    seen = dump.index("(uint8_t *)gBandNoise.seen, mapBins);")
+    record = dump.index(
+        "UART_writePolling(gDataUart, (uint8_t *)&gFireRecord, sizeof(gFireRecord));"
+    )
+    descriptors = dump.index("l3_writeFrameDescriptor(")
+    assert seen < record < descriptors
+
+
+def test_the_dump_format_names_version_11_as_the_host_does():
+    from openflight.iwr6843 import dump
+
+    header = (FIRMWARE_DIR / "dump_format.h").read_text(encoding="utf-8")
+    version = int(re.search(r"#define L3_DUMP_VERSION_FIRE (\d+)", header).group(1))
+    assert version == dump.DUMP_VERSION_FIRE == dump.MAX_SUPPORTED_DUMP_VERSION == 11
+
+
+def test_triggerlog_fire_prints_the_record_and_its_points():
+    trigger_log = body("l3_cli_triggerLog")
+    branch = trigger_log.index('strcmp(argv[1], "fire") == 0')
+    end = trigger_log.index('CLI_write("Done\\n");', branch)
+    fire = trigger_log[branch:end]
+    assert "l3_fire_record_format(&gFireRecord, line, sizeof(line));" in fire
+    assert "l3_fire_record_format_point(&gFireRecord, index, line, sizeof(line)) > 0" in fire
+    assert "trace|track|shot|fire|" in SOURCE
+
+
+def test_the_fire_module_is_built_on_the_board_and_the_host():
+    from openflight.iwr6843 import firmware_host
+
+    makefile = (FIRMWARE_DIR / "makefile").read_text(encoding="utf-8")
+    assert " l3_fire.c" in makefile
+    assert "l3_fire.c" in firmware_host.HOST_SOURCES
+    assert '#include "l3_fire.h"' in SOURCE

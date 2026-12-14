@@ -5,6 +5,7 @@ import { useSystemStore } from './stores/useSystemStore';
 import { useShotStore } from './stores/useShotStore';
 import { useCameraStore } from './stores/useCameraStore';
 import { useDebugStore } from './stores/useDebugStore';
+import { useRadarViewStore } from './stores/useRadarViewStore';
 import { useProfileStore } from './stores/useProfileStore';
 import { useHeroMetricStore } from './stores/useHeroMetricStore';
 import { useCameraReplayController } from './hooks/useCameraReplayController';
@@ -29,6 +30,7 @@ import {
   PanelHeader,
   PanelAction,
   PickerOverlay,
+  RadarPanel,
   ShotsPanel,
   StatsPanel,
   clubSections,
@@ -44,6 +46,9 @@ import { useLaunchDaddy, LaunchDaddyOverlay, LaunchDaddyBrand } from './componen
 
 import { useI18n } from './i18n/useI18n';
 import './components/panel/panel.css';
+
+const NO_HIDDEN_VIEWS: ReadonlySet<PanelView> = new Set();
+const RADAR_HIDDEN: ReadonlySet<PanelView> = new Set(['radar']);
 
 function AppContent() {
   const { t } = useI18n();
@@ -105,7 +110,15 @@ function AppContent() {
     }))
   );
 
-  const [currentView, setCurrentView] = useState<PanelView>('live');
+  const { radarEnabled, radarViews } = useRadarViewStore(
+    useShallow((state) => ({ radarEnabled: state.enabled, radarViews: state.views }))
+  );
+
+  const [chosenView, setCurrentView] = useState<PanelView>('live');
+  // The Radar tab exists only while the server runs the panel (--debug).
+  const radarShown = radarEnabled === true;
+  const hiddenViews = radarShown ? NO_HIDDEN_VIEWS : RADAR_HIDDEN;
+  const currentView: PanelView = chosenView === 'radar' && !radarShown ? 'live' : chosenView;
   const [selectedClub, setSelectedClub] = useState('driver');
   const [selectedTrainingImplement, setSelectedTrainingImplement] = useState('driver');
   const [menuOpen, setMenuOpen] = useState(false);
@@ -378,6 +391,7 @@ function AppContent() {
             onUpdateCaptureSettings={(settings) => socketService.setCameraCaptureSettings(settings)}
           />
         )}
+        {currentView === 'radar' && <RadarPanel enabled={radarEnabled} views={radarViews} />}
         {currentView === 'debug' && (
           <div className="panel">
             <PanelHeader
@@ -455,6 +469,7 @@ function AppContent() {
 
       <PanelFooter
         currentView={currentView}
+        hiddenViews={hiddenViews}
         onChangeView={setCurrentView}
         onOpenMenu={() => setMenuOpen((open) => !open)}
         menuOpen={menuOpen}
@@ -469,6 +484,7 @@ function AppContent() {
     </div>
   );
 }
+
 
 function App() {
   return <AppContent />;

@@ -18,6 +18,9 @@ import { handleShotMessage, handleShotUpdate, type ShotMessage, type ShotUpdateM
 import { ingestSessionClub } from './sessionClubSync';
 import { remainingShotsAfterClear } from './sessionClear';
 import { useProfileStore } from '../stores/useProfileStore';
+import { useRadarViewStore } from '../stores/useRadarViewStore';
+import { loadRadarViews } from './radarViews';
+import type { RadarView } from '../types/radarView';
 import type { ProfilesSnapshot } from '../types/profile';
 
 const SOCKET_URL = getServerOrigin();
@@ -55,6 +58,8 @@ class SocketService {
       this.socket?.emit('get_radar_config');
       this.socket?.emit('get_camera_capture_settings');
       this.socket?.emit('get_profiles');
+      // Every connect: a restarted server may have --debug (the Radar tab) on or off.
+      void loadRadarViews();
     });
 
     this.socket.on('disconnect', () => {
@@ -74,6 +79,10 @@ class SocketService {
 
     this.socket.on('shot', (data: ShotMessage) => {
       handleShotMessage(data);
+    });
+
+    this.socket.on('radar_view', (data: RadarView) => {
+      useRadarViewStore.getState().upsertView(data);
     });
 
     this.socket.on('shot_update', (data: ShotUpdateMessage) => {

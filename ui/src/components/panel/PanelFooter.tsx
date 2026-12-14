@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import Logo from '../../logo/Logo';
 import { TabBar } from '../ui/TabBar';
+import { useDragScroll } from '../../hooks/useDragScroll';
 import type { PanelView } from './views';
 import { PANEL_VIEWS } from './views';
 import { useI18n } from '../../i18n/useI18n';
@@ -26,6 +27,8 @@ interface PanelFooterProps {
    * `renderToString` keeps the store's server snapshot at `null`.
    */
   powerStatus?: PowerStatus | null;
+  /** Tabs this unit cannot use right now (Radar without --debug). */
+  hiddenViews?: ReadonlySet<PanelView>;
 }
 
 const VIEWS_WITH_UNITS: ReadonlySet<PanelView> = new Set(['live', 'stats', 'shots']);
@@ -47,6 +50,7 @@ export function PanelFooter({
   debugRecording,
   brand,
   powerStatus: powerStatusProp,
+  hiddenViews,
 }: PanelFooterProps) {
   const { t } = useI18n();
   const { unitSystem } = useUnitPreference();
@@ -54,7 +58,9 @@ export function PanelFooter({
   const showUnits = VIEWS_WITH_UNITS.has(currentView);
   const storePowerStatus = useSystemStore((state) => state.powerStatus);
   const powerStatus = powerStatusProp !== undefined ? powerStatusProp : storePowerStatus;
-  const options = PANEL_VIEWS.map((view) => {
+  const navRef = useRef<HTMLDivElement | null>(null);
+  const dragScroll = useDragScroll(navRef, 'x');
+  const options = PANEL_VIEWS.filter((view) => !hiddenViews?.has(view.id)).map((view) => {
     const label = t(`nav.${view.id}` as MessageKey);
     switch (view.id) {
       case 'shots':
@@ -88,7 +94,15 @@ export function PanelFooter({
         {brand ?? <Logo size="small" variant="mono" />}
       </button>
 
-      <div className="panel-footer__nav">
+      <div
+        className="panel-footer__nav"
+        ref={navRef}
+        onPointerDown={dragScroll.onPointerDown}
+        onPointerMove={dragScroll.onPointerMove}
+        onPointerUp={dragScroll.onPointerUp}
+        onPointerCancel={dragScroll.onPointerCancel}
+        onClickCapture={dragScroll.onClickCapture}
+      >
         <TabBar
           className="panel-footer__tabs"
           ariaLabel={t('nav.panels')}

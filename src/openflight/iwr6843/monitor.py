@@ -729,6 +729,8 @@ class IWR6843CaptureMonitor:
         self._condition = threading.Condition()
         self._worker: threading.Thread | None = None
         self._trigger_observers = list(trigger_observers or [])
+        # Told of each finished capture (good or failed) after it is stored.
+        self._capture_observers: list[Callable[[IWR6843Capture], None]] = []
         self.slice_planner = slice_planner
         self.self_trigger = self_trigger
         # Firmware picks the cells itself (l3track). Cleared if it cannot.
@@ -1093,6 +1095,15 @@ class IWR6843CaptureMonitor:
         """Notify one more listener when a trigger is accepted."""
         self._trigger_observers.append(observer)
 
+    def add_capture_observer(self, observer: Callable[[IWR6843Capture], None]) -> None:
+        """Notify one more listener of each finished capture, failed ones included.
+
+        Called on the serial worker right after the capture is stored, so an
+        observer must hand slow work to its own thread; an observer that
+        raises is logged and skipped.
+        """
+        self._capture_observers.append(observer)
+
     def submit(self, name: str, job: Callable[[IWR6843Radar], None]) -> bool:
         """Queue serial work behind any capture. False when not running.
 
@@ -1452,6 +1463,11 @@ class IWR6843CaptureMonitor:
             self._capture_active = False
             self._captures.append(capture)
             self._condition.notify_all()
+        for observer in self._capture_observers:
+            try:
+                observer(capture)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning("[IWR6843] Capture observer failed", exc_info=True)
         logger.info(
             "[IWR6843] Capture #%d complete: %s in %.2fs",
             sequence,

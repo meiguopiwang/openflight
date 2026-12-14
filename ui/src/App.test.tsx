@@ -23,10 +23,12 @@ describe('App shell', () => {
   it('renders every panel tab, with Profiles as a first-class view', () => {
     const html = renderToString(<App />);
 
-    for (const view of PANEL_VIEWS) {
+    for (const view of PANEL_VIEWS.filter((v) => v.id !== 'radar')) {
       expect(html).toContain(`<span>${view.label}</span>`);
     }
-    expect(PANEL_VIEWS.map((view) => view.id)).toEqual(['live', 'stats', 'shots', 'camera', 'profiles', 'debug']);
+    // Radar waits until the server says it runs the panel (--debug).
+    expect(html).not.toContain('<span>Radar</span>');
+    expect(PANEL_VIEWS.map((view) => view.id)).toEqual(['live', 'stats', 'shots', 'camera', 'radar', 'profiles', 'debug']);
   });
 
   it('marks the Live tab pressed and shows the Live panel', () => {

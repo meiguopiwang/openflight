@@ -158,6 +158,8 @@ kld7_horizontal = None
 
 # TI IWR6843 L3 rolling-buffer capture + LCMF-v1 launch angle.
 iwr6843_runtime = None
+# The Radar panel's per-trigger views (iwr6843/radar_view.py) while the IWR6843 runs.
+radar_views = None
 iwr6843_runtime_config: dict = {"enabled": False}
 # Polls the firmware's ball-placement detector for the kiosk's setup banner
 # (the iwr_setup event). None unless the detector is on.
@@ -5153,7 +5155,7 @@ def start_monitor(
         mock_enrichment_ms: In mock mode, simulate optional hardware taking this
             long, so shots go provisional then final (0 disables)
     """
-    global monitor, mock_mode, mock_swing_speed_mode, debug_mode, radar_config
+    global monitor, mock_mode, mock_swing_speed_mode, debug_mode, radar_config, radar_views
 
     if trigger_type == "hardware" and sample_rate_ksps != 30:
         raise ValueError("Hardware trigger mode requires a 30 ksps sample rate")
@@ -5285,14 +5287,10 @@ def start_monitor(
         )
     elif not mock:
 
-        def on_trigger_diagnostic(data: dict):
-            """Forward trigger diagnostics to connected UI clients."""
-            socketio.emit("trigger_diagnostic", data)
-
         monitor.start(  # pylint: disable=unexpected-keyword-arg
             shot_callback=on_shot_detected,
             live_callback=on_live_reading,
-            diagnostic_callback=on_trigger_diagnostic,
+            diagnostic_callback=_on_trigger_diagnostic,
             processing_callback=on_shot_processing,
         )
         if iwr6843_runtime is not None:
@@ -5304,6 +5302,8 @@ def start_monitor(
                 capture_monitor.add_trigger_observer(
                     lambda _timestamp, radar=ops_radar: radar.request_capture()
                 )
+            # After the S! observer, so the OPS hears the fire first.
+            radar_views = _radar_views_for(capture_monitor)
             capture_monitor.arm()
     else:
         monitor.start(  # pylint: disable=unexpected-keyword-arg
@@ -5311,6 +5311,49 @@ def start_monitor(
             live_callback=on_live_reading,
             processing_callback=on_shot_processing,
         )
+
+
+def _on_trigger_diagnostic(data: dict) -> None:
+    """Forward an OPS trigger outcome to the UI and label its Radar panel view."""
+    socketio.emit("trigger_diagnostic", data)
+    if radar_views is not None:
+        radar_views.ops_outcome(data)
+
+
+def _start_radar_views(capture_monitor, *, background: bool = True):
+    """The Radar panel's book for ``capture_monitor``: told of each trigger and
+    finished capture, and emitting ``radar_view`` on every change. The picture
+    reads the monitor's setup when it is drawn, so menu changes show at once."""
+    from .iwr6843 import radar_view  # pylint: disable=import-outside-toplevel
+
+    book = radar_view.RadarViews(
+        analyse=lambda raw: radar_view.analyze_capture(
+            raw, radar_view.setup_from_monitor(capture_monitor)
+        ),
+        publish=lambda view: socketio.emit("radar_view", view),
+        background=background,
+    )
+    capture_monitor.add_trigger_observer(book.trigger)
+    capture_monitor.add_capture_observer(book.capture_finished)
+    return book
+
+
+def _radar_views_for(capture_monitor):
+    """The Radar panel's book, or None without --debug: only then is the ring
+    read back, and without a recording there is no picture (the UI hides
+    the tab when the views endpoint says so)."""
+    if not getattr(capture_monitor, "readback", False):
+        logger.info("[RADAR VIEW] Off: the Radar panel needs --debug (the ring readback)")
+        return None
+    return _start_radar_views(capture_monitor)
+
+
+@app.route("/api/iwr6843/radar-views")
+def iwr6843_radar_views():
+    """The Radar panel's latest triggers, oldest first; 404 without the IWR6843 or --debug."""
+    if radar_views is None:
+        return jsonify({"enabled": False, "views": []}), 404
+    return jsonify({"enabled": True, "views": radar_views.views()})
 
 
 def _cloud_raw_uploads_enabled() -> bool:

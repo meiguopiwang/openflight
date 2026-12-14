@@ -302,6 +302,83 @@ def test_capture_monitor_notifies_trigger_observers(tmp_path):
     monitor.stop()
 
 
+def _wait_for(predicate, timeout_s: float = 2.0) -> bool:
+    """Poll ``predicate``: observers run on the worker just after the capture is stored."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def _observed_monitor(tmp_path, radar):
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    return IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=radar,
+        button_factory=FakeButton,
+    )
+
+
+def test_capture_observers_get_each_finished_capture(tmp_path):
+    monitor = _observed_monitor(tmp_path, FakeRadar(_raw_dump()))
+    finished = []
+    monitor.add_capture_observer(finished.append)
+    monitor.start()
+
+    edge = time.time()
+    assert monitor.notify_trigger(edge)
+    capture = monitor.capture_for_shot(edge, timeout_s=1.0)
+
+    assert capture is not None and capture.valid
+    assert _wait_for(lambda: len(finished) == 1)
+    assert finished == [capture]
+    assert finished[0].trigger_timestamp == edge
+    monitor.stop()
+
+
+def test_capture_observers_hear_a_failed_readback_too(tmp_path):
+    monitor = _observed_monitor(tmp_path, FakeRadar(b"", error=RuntimeError("uart timeout")))
+    finished = []
+    monitor.add_capture_observer(finished.append)
+    monitor.start()
+
+    edge = time.time()
+    assert monitor.notify_trigger(edge)
+    capture = monitor.capture_for_shot(edge, timeout_s=1.0)
+
+    assert capture is not None and not capture.valid
+    assert _wait_for(lambda: len(finished) == 1)
+    assert finished == [capture]
+    assert "uart timeout" in finished[0].error
+    monitor.stop()
+
+
+def test_a_failing_capture_observer_does_not_stop_the_next_capture(tmp_path):
+    monitor = _observed_monitor(tmp_path, FakeRadar(_raw_dump()))
+    finished = []
+
+    def broken(_capture):
+        raise RuntimeError("listener bug")
+
+    monitor.add_capture_observer(broken)
+    monitor.add_capture_observer(finished.append)
+    monitor.start()
+
+    first = time.time()
+    assert monitor.notify_trigger(first)
+    assert _wait_for(lambda: len(finished) == 1)
+    second = first + 10.0
+    assert monitor.notify_trigger(second)
+    assert _wait_for(lambda: len(finished) == 2)
+
+    assert [c.trigger_timestamp for c in finished] == [first, second]
+    monitor.stop()
+
+
 def test_capture_monitor_records_temperature_report_from_dump_header(tmp_path):
     config = tmp_path / "radar.cfg"
     config.write_text("sensorStart\n", encoding="utf-8")

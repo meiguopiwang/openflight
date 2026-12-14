@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Radar panel on the kiosk.** A Radar tab shows each IWR6843 trigger's
+  range x time picture (moving-return energy, time up) with the club, ball,
+  dropped ball points and targets the firmware replay finds, the tee, the
+  fire and the end of the capture, beside plain lines on what happened: the
+  OPS shot or rejected trigger, whether the board saw a ball leave, how many
+  ball points it kept, and the launch angle and direction or why the angle
+  is missing. It appears about 0.1 s after the readback; the tab is only
+  there with `--debug`, the one mode that reads the ring back, so a kiosk
+  without it shows no Radar tab. Older and newer step through the last ten, so a
+  settings change can be judged shot by shot. Server: `iwr6843/radar_view.py`
+  (the dump viewer's analysis with the board's fire record and the kiosk's
+  mount), the capture monitor's new capture observers, the `radar_view`
+  socket event and `GET /api/iwr6843/radar-views`. The footer tab row now
+  takes the space the meta leaves and drags sideways when it overflows.
 - **Docs: the IWR6843 firmware tunables table.** Constants → IWR6843
   firmware tunables lists all 52 constants a replay may override, with the
   firmware's default, the sweep range and what each does, generated from the
